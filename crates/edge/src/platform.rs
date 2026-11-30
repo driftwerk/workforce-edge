@@ -52,9 +52,7 @@ use workforce_common::postgres::PostgresPool;
 use crate::admin::{AdminAuth, AdminConfig, AdminOidc};
 use crate::boot::SessionRoot;
 use crate::config_store::{EdgeAuditStore, EdgeOperatorStore, Operator};
-use crate::ingress::{
-    client_ip, digests_match, request_host, token_digest, RateLimiter, TokenDigest,
-};
+use crate::ingress::{digests_match, token_digest, RateLimiter, TokenDigest};
 use crate::outbound::OutboundPolicy;
 use crate::server::EdgeState;
 use crate::settings::LlmStatus;
@@ -660,7 +658,9 @@ fn platform_for(
     peer: Option<SocketAddr>,
 ) -> Option<Arc<PlatformState>> {
     let platform = state.platform()?;
-    let host = request_host(state.trusted_proxies(), headers, peer.map(|p| p.ip()))?;
+    let host = state
+        .trusted_proxies()
+        .request_host(headers, peer.map(|p| p.ip()))?;
     platform.is_host(&host).then(|| Arc::clone(platform))
 }
 
@@ -770,7 +770,7 @@ async fn login_start(
     let Some(platform) = platform_for(&state, &headers, Some(peer)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !platform.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -837,7 +837,7 @@ async fn login_callback(
     else {
         return login_error("Your sign-in link expired — please try again.");
     };
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !platform.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -1931,7 +1931,7 @@ async fn admin_login_rescue(
     let (Some(platform), Some(auth)) = (state.platform(), tenant.admin.as_ref()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -1973,7 +1973,10 @@ async fn tls_ask(
     Query(params): Query<HashMap<String, String>>,
 ) -> StatusCode {
     let platform = state.platform();
-    if let Some(host) = request_host(state.trusted_proxies(), &headers, Some(peer.ip())) {
+    if let Some(host) = state
+        .trusted_proxies()
+        .request_host(&headers, Some(peer.ip()))
+    {
         let public_site = platform.is_some_and(|p| p.is_host(&host))
             || !matches!(state.resolve(&host), Resolved::Unknown);
         if public_site {
@@ -1989,7 +1992,7 @@ async fn tls_ask(
     {
         return StatusCode::OK;
     }
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !state.admit_unresolved(ip) {
         return StatusCode::TOO_MANY_REQUESTS;
     }

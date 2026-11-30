@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use eyre::{Result, WrapErr};
-use ipnetwork::IpNetwork;
 use vellev_client::{Client as VellevClient, Options as VellevOptions};
 use workforce_agent::artifacts::FsArtifactStore;
 use workforce_common::backend::connect_with_retry;
@@ -27,7 +26,7 @@ use workforce_memory::weaviate::WeaviateStore;
 
 use crate::analytics::{run_edge_analytics_migrations, EdgeAnalyticsStore};
 use crate::config::{ArtifactsConfig, EdgeConfig, MemoryBackend, VellevConfig};
-use crate::ingress::parse_trusted_proxies;
+use crate::ingress::TrustedProxies;
 use crate::outbound::OutboundPolicy;
 use crate::settings::TenantSettingsStore;
 use crate::tenant::{rls_enforced, run_edge_migrations, TenantId, TenantPool, TenantStore};
@@ -166,7 +165,7 @@ pub struct SharedInfra {
     /// under, and the TTL its files carry. `None` leaves the feature off.
     artifacts: Option<ArtifactsConfig>,
     /// Proxy hops trusted to set the forwarded client address and host.
-    pub trusted_proxies: Vec<IpNetwork>,
+    pub trusted_proxies: TrustedProxies,
     /// Whether the pool's role is bound by the row-level-security policies —
     /// the precondition for serving more than one tenant.
     pub rls_enforced: bool,
@@ -384,7 +383,7 @@ impl SharedInfra {
             vellev: None,
             vellev_admin: None,
             artifacts: None,
-            trusted_proxies: vec![],
+            trusted_proxies: TrustedProxies::default(),
             rls_enforced: false,
             master_key: None,
             session_root: None,
@@ -532,7 +531,7 @@ pub async fn connect(config: &EdgeConfig) -> Result<SharedInfra> {
         vellev: config.vellev.clone(),
         vellev_admin,
         artifacts: config.artifacts.clone(),
-        trusted_proxies: parse_trusted_proxies(&config.server.trusted_proxies),
+        trusted_proxies: TrustedProxies::from_server(&config.server)?,
         rls_enforced,
         master_key,
         session_root,

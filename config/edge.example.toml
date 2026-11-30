@@ -13,9 +13,19 @@
 [server]
 # Address the public + widget surface binds to. Behind a public ALB in prod.
 bind = "0.0.0.0:8080"
-# Proxy CIDRs trusted to set X-Forwarded-For, so per-IP rate limiting keys on
-# the real client rather than the load balancer.
+# Proxy CIDRs trusted to say who the client is, so per-IP rate limiting keys on
+# the real client rather than the load balancer. Every X-Forwarded-For line is
+# read right to left and the first hop outside this list is the client; a hop
+# that is not an address stops the walk at the nearest trusted one. A /0 is
+# refused. List every proxy between the internet and the edge: for
+# Cloudflare -> ALB -> edge without client_address_header, that is the ALB's
+# subnet and Cloudflare's published ranges.
 trusted_proxies = ["10.0.0.0/8"]
+# A header a trusted proxy sets to the client's address on its own, read before
+# X-Forwarded-For when it holds exactly one address. Set it only when no client
+# can reach the trusted proxies without it being overwritten, e.g.
+# CF-Connecting-IP behind a load balancer that admits only Cloudflare.
+# client_address_header = "CF-Connecting-IP"
 # Per-IP public request budget per minute.
 rate_limit_per_min = 60
 # Ceiling on agent turns running concurrently across all sockets. Keep it below

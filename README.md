@@ -63,6 +63,22 @@ config.
 Edge builds against the Workforce core crates, pinned to one revision in
 `Cargo.toml`. To work against a local core checkout, see `.cargo/config.toml`.
 
+## Behind a proxy
+
+The per-IP limits key on the client's address. Behind a reverse proxy or load
+balancer, list it in `[server] trusted_proxies`, or every visitor shares the
+proxy's address and one budget. The edge believes forwarded addresses only
+from a trusted peer:
+
+- Every `X-Forwarded-For` line is read right to left, past trusted hops; the
+  first hop outside the list is the client. A hop that is not an address stops
+  the walk at the nearest trusted one.
+- `client_address_header` (e.g. `CF-Connecting-IP`) is read first when it holds
+  exactly one address. Set it only when clients cannot reach the trusted
+  proxies around the service that sets it.
+- A forwarded loopback or unspecified address is never believed, and IPv6
+  clients are limited per /64.
+
 ## Metrics
 
 With `[metrics] enabled = true`, the edge serves Prometheus metrics at
