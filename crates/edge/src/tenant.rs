@@ -1523,8 +1523,11 @@ struct EmbeddedEdgeMigrations;
 #[async_trait::async_trait]
 impl MigrationRun for EmbeddedEdgeMigrations {
     async fn run(&self, client: &mut tokio_postgres::Client) -> Result<(), PostgresError> {
-        embedded::migrations::runner()
-            .set_migration_table_name(HISTORY_TABLE)
+        let mut runner = embedded::migrations::runner();
+        runner.set_migration_table_name(HISTORY_TABLE);
+        let rollback = is_rollback(&runner, client).await;
+        runner
+            .set_abort_missing(!rollback)
             .run_async(client)
             .await
             .map_err(PostgresError::from)?;
@@ -1532,11 +1535,71 @@ impl MigrationRun for EmbeddedEdgeMigrations {
     }
 }
 
+/// Whether the database has every migration this binary knows plus newer
+/// ones: a rollback to an older image, which runs on the newer schema (every
+/// migration only adds) rather than refusing to start. A database missing
+/// one of this binary's own migrations is not a rollback, and still refuses.
+async fn is_rollback(runner: &refinery::Runner, client: &mut tokio_postgres::Client) -> bool {
+    let known: Vec<u32> = runner
+        .get_migrations()
+        .iter()
+        .map(refinery::Migration::version)
+        .collect();
+    let newest = known.iter().copied().max().unwrap_or_default();
+    // No history table yet (a first boot) reads as nothing applied.
+    let applied: Vec<u32> = runner
+        .get_applied_migrations_async(client)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(refinery::Migration::version)
+        .collect();
+    let newer: Vec<u32> = applied.iter().copied().filter(|v| *v > newest).collect();
+    let rollback = !newer.is_empty() && known.iter().all(|v| applied.contains(v));
+    if rollback {
+        tracing::warn!(
+            ?newer,
+            "the edge schema is newer than this binary; running on it without those migrations"
+        );
+    }
+    rollback
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
     use workforce_postgres::test_support::with_test_pool;
+
+    /// An older image starts on a database a newer one migrated, passing
+    /// over the versions it does not know; a database missing one of its
+    /// own migrations still refuses it.
+    #[tokio::test]
+    async fn an_older_binary_starts_on_a_newer_schema_but_not_on_a_gap_in_its_own() {
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            run_session_migrations(&pool).await.unwrap();
+            run_edge_migrations(&pool).await.unwrap();
+            let conn = pool.get().await.unwrap();
+            conn.batch_execute(
+                "INSERT INTO refinery_edge_history (version, name, applied_on, checksum) \
+                 VALUES (9999, 'from_a_newer_image', '2026-11-30T00:00:00Z', '0')",
+            )
+            .await
+            .unwrap();
+            run_edge_migrations(&pool)
+                .await
+                .expect("an older image starts on a newer schema");
+
+            conn.batch_execute("DELETE FROM refinery_edge_history WHERE version = 1")
+                .await
+                .unwrap();
+            let err = run_edge_migrations(&pool)
+                .await
+                .expect_err("a gap in its own migrations is not a rollback");
+            assert!(format!("{err:#}").contains("missing"), "{err:#}");
+        })
+        .await;
+    }
 
     /// The set creates the edge's tables on a fresh database, adopts them
     /// unchanged where boot already created them, and keeps its history apart
