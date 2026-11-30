@@ -22,6 +22,12 @@ rate_limit_per_min = 60
 # the Postgres pool (default 16) so turns don't starve each other on a
 # connection.
 max_concurrent_turns = 8
+# Turns one signed-in user may run at once; a message past it is refused.
+user_max_concurrent_turns = 2
+# Turns one signed-in user may start per UTC day; 0 disables the cap.
+user_turns_per_day = 200
+# A tenant's turns per UTC day past which a warning is logged; 0 disables it.
+turns_per_day_alarm = 0
 
 # The edge's OWN Postgres — customer sessions live here. Never the hub's DB.
 [postgres]

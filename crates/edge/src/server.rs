@@ -594,6 +594,7 @@ impl EdgeState {
     /// The semaphore every turn in the process holds a permit from.
     fn turn_gate(&self, tenant: &TenantRuntime) -> TurnGate {
         TurnGate {
+            user: Arc::clone(&tenant.user_turns),
             tenant: Arc::clone(&tenant.turn_limit),
             global: Arc::clone(&self.global_turn_limit),
         }
@@ -1400,19 +1401,20 @@ async fn run_socket(
             .await;
             continue;
         }
-        // The plan's monthly caps, refused the same way: the customer reads
-        // why, nothing is recorded, and the admin's banner names the cap.
-        if let Err(limit) = caller.tenant.plan_usage.admit_turn(&caller.owner).await {
+        // The plan's monthly caps and the user's daily one, refused the same
+        // way: the customer reads why, nothing is recorded, and the admin's
+        // banner names a plan cap.
+        if let Err(refusal) = caller.tenant.plan_usage.admit_turn(&caller.owner).await {
             tracing::warn!(
                 agent = %agent_id,
                 conversation = %conversation,
                 replica = %replica,
-                limit = limit.field(),
-                "edge turn refused: plan limit reached"
+                limit = refusal.field(),
+                "edge turn refused: turn limit reached"
             );
             let _ = send_frame(
                 &mut sender,
-                &ServerFrame::error(PlanLimit::CODE, limit.message().into(), &conversation),
+                &ServerFrame::error(refusal.code(), refusal.message().into(), &conversation),
             )
             .await;
             continue;
@@ -2986,10 +2988,11 @@ async fn admin_settings_put(
     if update.limits.rate_limit_per_min == 0
         || update.limits.user_rate_limit_per_min == 0
         || update.limits.max_concurrent_turns == 0
+        || update.limits.user_max_concurrent_turns == 0
     {
         return settings_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "limits must each be at least 1",
+            "rate and concurrency limits must each be at least 1",
         );
     }
     let plan = tenant.plan_usage.plan();
@@ -8855,6 +8858,64 @@ mod tenant_tests {
             };
             assert_eq!(rebuilt.settings.limits.rate_limit_per_min, 100);
             assert_eq!(rebuilt.turn_limit.available_permits(), 2);
+        })
+        .await;
+    }
+
+    /// The per-user turn caps save with the other limits: a per-user ceiling
+    /// of 0 is refused, while a daily cap and alarm of 0 mean off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settings_save_sets_the_per_user_turn_caps() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let (state, store, cookie) =
+                settings_fixture_on(pool, crate::tenant::Plan::default()).await;
+            let (_, body) = send(
+                &state,
+                request(Method::GET, "/admin/api/settings", &cookie, None),
+            )
+            .await;
+            let mut doc = json(&body);
+            assert_eq!(doc["limits"]["user_max_concurrent_turns"], 2);
+            assert_eq!(doc["limits"]["user_turns_per_day"], 200);
+            assert_eq!(doc["limits"]["turns_per_day_alarm"], 0);
+            for derived in [
+                "llm_status",
+                "has_llm_key",
+                "has_token_exchange_secret",
+                "has_admin_client_secret",
+                "stored",
+                "editable",
+                "outbound",
+            ] {
+                doc.as_object_mut().unwrap().remove(derived);
+            }
+
+            let mut unbounded = doc.clone();
+            unbounded["limits"]["user_max_concurrent_turns"] = Value::from(0);
+            let (status, body) = send(
+                &state,
+                request(Method::PUT, "/admin/api/settings", &cookie, Some(unbounded)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(store.load().await.unwrap().is_none(), "nothing saved");
+
+            doc["limits"]["user_max_concurrent_turns"] = Value::from(3);
+            doc["limits"]["user_turns_per_day"] = Value::from(0);
+            doc["limits"]["turns_per_day_alarm"] = Value::from(5000);
+            let (status, body) = send(
+                &state,
+                request(Method::PUT, "/admin/api/settings", &cookie, Some(doc)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let stored = store.load().await.unwrap().unwrap().limits;
+            assert_eq!(stored.user_max_concurrent_turns, 3);
+            assert_eq!(stored.user_turns_per_day, 0);
+            assert_eq!(stored.turns_per_day_alarm, 5000);
         })
         .await;
     }

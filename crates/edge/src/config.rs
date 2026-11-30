@@ -406,6 +406,22 @@ pub struct ServerConfig {
     /// pool absorbs more than one connection per concurrent turn.
     #[serde(default = "default_max_concurrent_turns")]
     pub max_concurrent_turns: usize,
+    /// Turns one signed-in user may have running at once, across every agent
+    /// of the tenant. A message past it is refused rather than queued, so one
+    /// person cannot hold the tenant's share of `max_concurrent_turns`. A new
+    /// message in a conversation already running interrupts it as before.
+    #[serde(default = "default_user_max_concurrent_turns")]
+    pub user_max_concurrent_turns: usize,
+    /// Turns one signed-in user may start per UTC day, counted from the same
+    /// durable usage rows as the plan's monthly allowance, so every replica
+    /// sees one figure. A turn is counted when it ends, so a user may finish
+    /// up to `user_max_concurrent_turns` past it. `0` disables the cap.
+    #[serde(default = "default_user_turns_per_day")]
+    pub user_turns_per_day: u32,
+    /// A tenant's turns per UTC day past which a warning is logged, once a
+    /// day per replica. `0` (the default) disables the alarm.
+    #[serde(default)]
+    pub turns_per_day_alarm: u32,
     /// Serve every tenant in the registry, each on its registered hostnames,
     /// instead of the one `default` tenant on any host. Off by default: a
     /// self-hosted install is one tenant configured by this file. Requires
@@ -595,6 +611,14 @@ fn default_max_concurrent_turns() -> usize {
     8
 }
 
+pub(crate) fn default_user_max_concurrent_turns() -> usize {
+    2
+}
+
+pub(crate) fn default_user_turns_per_day() -> u32 {
+    200
+}
+
 fn default_sslmode() -> String {
     "require".to_string()
 }
@@ -701,6 +725,9 @@ mod tests {
         assert_eq!(config.server.bind, "0.0.0.0:8080");
         assert_eq!(config.server.rate_limit_per_min, 600);
         assert_eq!(config.server.user_rate_limit_per_min, 60);
+        assert_eq!(config.server.user_max_concurrent_turns, 2);
+        assert_eq!(config.server.user_turns_per_day, 200);
+        assert_eq!(config.server.turns_per_day_alarm, 0);
         assert_eq!(config.postgres.connect_budget_secs, 300);
         let MemoryBackend::Weaviate(weaviate) = config.memory_backend().unwrap() else {
             panic!("a [weaviate] section names Weaviate");

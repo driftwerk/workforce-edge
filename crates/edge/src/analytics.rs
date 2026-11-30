@@ -1049,6 +1049,36 @@ impl EdgeAnalyticsStore {
         })
     }
 
+    /// Customer turns since `since`: the tenant's, or one owner's.
+    pub async fn turns_since(&self, since: DateTime<Utc>, owner: Option<&str>) -> Result<u64> {
+        let conn = self
+            .pool
+            .conn(&self.tenant)
+            .await
+            .wrap_err("analytics pool")?;
+        let row = match owner {
+            Some(owner) => {
+                conn.query_one(
+                    "SELECT count(*) FROM edge_analytics.usage_events \
+                     WHERE tenant_id = $1 AND owner = $2 AND purpose = 'turn' AND ts >= $3",
+                    &[&self.tenant, &owner, &since],
+                )
+                .await
+            }
+            None => {
+                conn.query_one(
+                    "SELECT count(*) FROM edge_analytics.usage_events \
+                     WHERE tenant_id = $1 AND purpose = 'turn' AND ts >= $2",
+                    &[&self.tenant, &since],
+                )
+                .await
+            }
+        }
+        .wrap_err("counting turns")?;
+        conn.commit().await?;
+        Ok(row.get::<_, i64>(0) as u64)
+    }
+
     /// Whether `owner` has been seen since `since` — whether they are one
     /// of the period's users already, or would be a new one.
     pub async fn seen_since(&self, owner: &str, since: DateTime<Utc>) -> Result<bool> {

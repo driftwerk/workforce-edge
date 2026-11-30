@@ -27,7 +27,7 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::BytesMut;
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use deadpool_postgres::Object;
 use eyre::{eyre, Result, WrapErr};
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,8 @@ use crate::agent::EdgeAgent;
 use crate::analytics::{EdgeAnalyticsStore, PeriodUsage};
 use crate::boot::SessionRoot;
 use crate::config::{
-    AuditConfig, DemoConfig, EdgeConfig, GitConfig, GraderConfig, LlmConfig, TokenExchangeConfig,
+    default_user_max_concurrent_turns, default_user_turns_per_day, AuditConfig, DemoConfig,
+    EdgeConfig, GitConfig, GraderConfig, LlmConfig, TokenExchangeConfig,
 };
 use crate::ingress::{client_ip, request_host};
 use crate::outbound::OutboundPolicy;
@@ -321,6 +322,7 @@ impl Plan {
                 Some(cap) => limits.max_concurrent_turns.min(cap.max(1)),
                 None => limits.max_concurrent_turns,
             },
+            ..limits
         }
     }
 
@@ -466,6 +468,45 @@ impl fmt::Display for PlanLimit {
 
 impl Error for PlanLimit {}
 
+/// Why a customer's turn was refused before it started: a plan cap, or the
+/// tenant's cap on one user's turns per day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnRefusal {
+    Plan(PlanLimit),
+    UserDay,
+}
+
+impl TurnRefusal {
+    /// The code the widget's error frame carries.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Plan(_) => PlanLimit::CODE,
+            Self::UserDay => "daily_limit",
+        }
+    }
+
+    /// The limit, by its field name, for the log.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Plan(limit) => limit.field(),
+            Self::UserDay => "user_turns_per_day",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Plan(limit) => limit.message(),
+            Self::UserDay => "You've reached today's message limit. Please try again tomorrow.",
+        }
+    }
+}
+
+impl From<PlanLimit> for TurnRefusal {
+    fn from(limit: PlanLimit) -> Self {
+        Self::Plan(limit)
+    }
+}
+
 /// How long a usage snapshot is served before it is recounted. Short enough
 /// that a figure the admin reads is current; the writes that move a counter
 /// drop the snapshot anyway, so a cap binds on the write after it is
@@ -498,6 +539,10 @@ pub struct PlanUsage {
     period: Counter<PeriodUsage>,
     chunks: Counter<u64>,
     memory_objects: Counter<Option<u64>>,
+    user_turns_per_day: Option<u64>,
+    turns_per_day_alarm: Option<u64>,
+    today: Counter<(NaiveDate, u64)>,
+    alarmed_on: std::sync::Mutex<Option<NaiveDate>>,
 }
 
 /// One cached figure: the snapshot, a generation that every invalidation
@@ -570,11 +615,13 @@ impl<T: Clone> Counter<T> {
 impl PlanUsage {
     pub fn new(
         plan: Plan,
+        limits: &TenantLimits,
         tenant: TenantId,
         pool: TenantPool,
         analytics: Arc<EdgeAnalyticsStore>,
         memory: Arc<dyn MemoryStore>,
     ) -> Self {
+        let enabled = |n: u32| (n > 0).then_some(u64::from(n));
         Self {
             plan,
             tenant,
@@ -584,6 +631,10 @@ impl PlanUsage {
             period: Counter::new(),
             chunks: Counter::new(),
             memory_objects: Counter::new(),
+            user_turns_per_day: enabled(limits.user_turns_per_day),
+            turns_per_day_alarm: enabled(limits.turns_per_day_alarm),
+            today: Counter::new(),
+            alarmed_on: std::sync::Mutex::new(None),
         }
     }
 
@@ -622,6 +673,7 @@ impl PlanUsage {
         self.period.invalidate();
         self.chunks.invalidate();
         self.memory_objects.invalidate();
+        self.today.invalidate();
     }
 
     /// The month's turns and users.
@@ -662,6 +714,16 @@ impl PlanUsage {
             .await
     }
 
+    /// Whether `owner` may start a turn: under the plan's monthly caps, and
+    /// under the tenant's cap on one user's turns today. Admitting a turn
+    /// also raises the tenant's daily alarm when today's turns reach it.
+    pub async fn admit_turn(&self, owner: &str) -> std::result::Result<(), TurnRefusal> {
+        self.admit_month(owner).await?;
+        self.admit_user_today(owner).await?;
+        self.watch_today().await;
+        Ok(())
+    }
+
     /// Whether `owner` may start a turn under the monthly caps: refused once
     /// the month's turns are used, or when they are a user the month has
     /// not seen and the user cap is full. Only the month is counted — the
@@ -669,7 +731,7 @@ impl PlanUsage {
     /// count that fails admits the turn and says so in the log — the
     /// database is also what would record the turn, so refusing on its
     /// failure would stop every customer for a fault that is not the plan's.
-    pub async fn admit_turn(&self, owner: &str) -> std::result::Result<(), PlanLimit> {
+    async fn admit_month(&self, owner: &str) -> std::result::Result<(), PlanLimit> {
         if self.plan.turns_per_month.is_none() && self.plan.active_users.is_none() {
             return Ok(());
         }
@@ -711,6 +773,71 @@ impl PlanUsage {
         Ok(())
     }
 
+    /// Whether `owner` has turns left today. Counted afresh from the usage
+    /// rows rather than cached, so every replica refuses on the same figure;
+    /// a count that fails admits the turn, as the monthly one does.
+    async fn admit_user_today(&self, owner: &str) -> std::result::Result<(), TurnRefusal> {
+        let Some(cap) = self.user_turns_per_day else {
+            return Ok(());
+        };
+        match self
+            .analytics
+            .turns_since(day_start(Utc::now()), Some(owner))
+            .await
+        {
+            Ok(turns) if turns >= cap => Err(TurnRefusal::UserDay),
+            Ok(_) => Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    tenant = %self.tenant, error = %e,
+                    "the user's turns today could not be counted; admitting the turn"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Log a warning the first time today's turns reach the tenant's daily
+    /// alarm. The figure is cached like the month's, and one counted
+    /// before midnight never raises today's alarm.
+    async fn watch_today(&self) {
+        let Some(threshold) = self.turns_per_day_alarm else {
+            return;
+        };
+        let counted = self
+            .today
+            .get(|| async {
+                let now = Utc::now();
+                let turns = self.analytics.turns_since(day_start(now), None).await?;
+                Ok((now.date_naive(), turns))
+            })
+            .await;
+        let (day, turns) = match counted {
+            Ok(counted) => counted,
+            Err(e) => {
+                tracing::warn!(
+                    tenant = %self.tenant, error = %e,
+                    "the tenant's turns today could not be counted for its daily alarm"
+                );
+                return;
+            }
+        };
+        let raised = {
+            let mut alarmed_on = self.alarmed_on.lock().expect("daily alarm");
+            let due = alarm_due(*alarmed_on, Utc::now().date_naive(), day, turns, threshold);
+            if due {
+                *alarmed_on = Some(day);
+            }
+            due
+        };
+        if raised {
+            tracing::warn!(
+                tenant = %self.tenant, turns, threshold,
+                "tenant daily turn alarm: today's turns reached the alarm threshold"
+            );
+        }
+    }
+
     /// Whether a knowledge corpus of `chunks_after` chunks fits the plan.
     pub fn admit_chunks(&self, chunks_after: u64) -> std::result::Result<(), PlanLimit> {
         match self.plan.knowledge_chunks {
@@ -742,12 +869,32 @@ impl PlanUsage {
 /// Midnight UTC on the first of `now`'s month: where the monthly counters
 /// restart.
 pub fn month_start(now: DateTime<Utc>) -> DateTime<Utc> {
-    now.date_naive()
-        .with_day(1)
-        .expect("every month has a first day")
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight exists")
-        .and_utc()
+    midnight(
+        now.date_naive()
+            .with_day(1)
+            .expect("every month has a first day"),
+    )
+}
+
+/// Midnight UTC on `now`'s day: where the daily counters restart.
+pub fn day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+    midnight(now.date_naive())
+}
+
+fn midnight(day: NaiveDate) -> DateTime<Utc> {
+    day.and_time(NaiveTime::MIN).and_utc()
+}
+
+/// Whether a tenant's daily alarm fires: `turns`, counted on `counted_on`,
+/// are today's and reach `threshold`, and it has not fired today.
+fn alarm_due(
+    alarmed_on: Option<NaiveDate>,
+    today: NaiveDate,
+    counted_on: NaiveDate,
+    turns: u64,
+    threshold: u64,
+) -> bool {
+    counted_on == today && turns >= threshold && alarmed_on != Some(today)
 }
 
 /// One tenant of the deployment.
@@ -1020,12 +1167,20 @@ pub struct TenantSettings {
     pub playbooks_dir: Option<String>,
 }
 
-/// A tenant's share of the process: request and turn budgets.
+/// A tenant's share of the process: request and turn budgets. The fields
+/// mirror `[server]`'s; those added later default as the file does, so a
+/// row saved before them still reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantLimits {
     pub rate_limit_per_min: u32,
     pub user_rate_limit_per_min: u32,
     pub max_concurrent_turns: usize,
+    #[serde(default = "default_user_max_concurrent_turns")]
+    pub user_max_concurrent_turns: usize,
+    #[serde(default = "default_user_turns_per_day")]
+    pub user_turns_per_day: u32,
+    #[serde(default)]
+    pub turns_per_day_alarm: u32,
 }
 
 impl TenantSettings {
@@ -1146,6 +1301,9 @@ impl TenantSettings {
                 rate_limit_per_min: cfg.server.rate_limit_per_min,
                 user_rate_limit_per_min: cfg.server.user_rate_limit_per_min,
                 max_concurrent_turns: cfg.server.max_concurrent_turns.max(1),
+                user_max_concurrent_turns: cfg.server.user_max_concurrent_turns.max(1),
+                user_turns_per_day: cfg.server.user_turns_per_day,
+                turns_per_day_alarm: cfg.server.turns_per_day_alarm,
             },
             plan: Plan::default(),
             outbound: cfg.server.default_outbound,
@@ -1615,6 +1773,9 @@ mod tests {
             rate_limit_per_min: 600,
             user_rate_limit_per_min: 60,
             max_concurrent_turns: 8,
+            user_max_concurrent_turns: 2,
+            user_turns_per_day: 200,
+            turns_per_day_alarm: 1000,
         };
         assert_eq!(
             Plan::default().cap_limits(limits),
@@ -1634,14 +1795,15 @@ mod tests {
                 rate_limit_per_min: 100,
                 user_rate_limit_per_min: 1,
                 max_concurrent_turns: 2,
+                ..limits
             },
             "capped, and never below 1"
         );
         assert_eq!(plan.limit_over_ceiling(&limits), Some("rate_limit_per_min"));
         let under = TenantLimits {
             rate_limit_per_min: 50,
-            user_rate_limit_per_min: 60,
             max_concurrent_turns: 1,
+            ..limits
         };
         assert_eq!(
             plan.limit_over_ceiling(&under),
@@ -1668,6 +1830,64 @@ mod tests {
         assert_eq!(settings.limits.rate_limit_per_min, 100);
         assert_eq!(settings.limits.user_rate_limit_per_min, 1);
         assert_eq!(settings.limits.max_concurrent_turns, 2);
+    }
+
+    /// A settings row saved before the per-user turn caps reads them as the
+    /// file's defaults, with the daily alarm off.
+    #[test]
+    fn limits_saved_before_the_turn_caps_read_with_their_defaults() {
+        let limits: TenantLimits = serde_json::from_value(serde_json::json!({
+            "rate_limit_per_min": 100,
+            "user_rate_limit_per_min": 10,
+            "max_concurrent_turns": 4,
+        }))
+        .unwrap();
+        assert_eq!(
+            limits,
+            TenantLimits {
+                rate_limit_per_min: 100,
+                user_rate_limit_per_min: 10,
+                max_concurrent_turns: 4,
+                user_max_concurrent_turns: 2,
+                user_turns_per_day: 200,
+                turns_per_day_alarm: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_day_starts_at_midnight_utc() {
+        let now = DateTime::parse_from_rfc3339("2026-03-01T17:45:12Z")
+            .unwrap()
+            .to_utc();
+        assert_eq!(day_start(now).to_rfc3339(), "2026-03-01T00:00:00+00:00");
+        assert_eq!(month_start(now), day_start(now), "the first is both");
+        let later = DateTime::parse_from_rfc3339("2026-03-19T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert_eq!(day_start(later), later);
+    }
+
+    /// The alarm fires once today's turns reach the threshold, not again the
+    /// same day, again the next, and never on a figure counted yesterday.
+    #[test]
+    fn the_daily_alarm_fires_once_a_day_on_todays_figure() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 19).unwrap();
+        let yesterday = today.pred_opt().unwrap();
+        assert!(!alarm_due(None, today, today, 99, 100), "under");
+        assert!(alarm_due(None, today, today, 100, 100), "reached");
+        assert!(
+            alarm_due(Some(yesterday), today, today, 150, 100),
+            "re-armed"
+        );
+        assert!(
+            !alarm_due(Some(today), today, today, 150, 100),
+            "once a day"
+        );
+        assert!(
+            !alarm_due(Some(yesterday), today, yesterday, 150, 100),
+            "yesterday's figure"
+        );
     }
 
     /// The derived session secret is an HKDF subkey of the install secret
@@ -2054,16 +2274,37 @@ pub(crate) mod plan_tests {
             .unwrap();
     }
 
-    /// A `PlanUsage` for `default` on `pool`, counting `memory`.
+    /// A `PlanUsage` for `default` on `pool`, counting `memory`, with no
+    /// daily cap or alarm.
     pub(crate) fn plan_usage(
         pool: &PostgresPool,
         plan: Plan,
         memory: Arc<dyn MemoryStore>,
     ) -> Arc<PlanUsage> {
+        plan_usage_daily(pool, plan, memory, 0, 0)
+    }
+
+    /// [`plan_usage`] with a daily cap per user and a daily alarm.
+    pub(crate) fn plan_usage_daily(
+        pool: &PostgresPool,
+        plan: Plan,
+        memory: Arc<dyn MemoryStore>,
+        user_turns_per_day: u32,
+        turns_per_day_alarm: u32,
+    ) -> Arc<PlanUsage> {
         let tenant = TenantId::default_tenant();
         let tenants = TenantPool::new(pool.clone());
+        let limits = TenantLimits {
+            rate_limit_per_min: 600,
+            user_rate_limit_per_min: 60,
+            max_concurrent_turns: 8,
+            user_max_concurrent_turns: 2,
+            user_turns_per_day,
+            turns_per_day_alarm,
+        };
         Arc::new(PlanUsage::new(
             plan,
+            &limits,
             tenant.clone(),
             tenants.clone(),
             Arc::new(EdgeAnalyticsStore::new(tenants, tenant)),
@@ -2418,10 +2659,10 @@ pub(crate) mod plan_tests {
                 },
                 Arc::clone(&memory),
             );
-            assert_eq!(capped.admit_turn("a").await, Err(PlanLimit::Turns));
+            assert_eq!(capped.admit_turn("a").await, Err(PlanLimit::Turns.into()));
             assert_eq!(
                 capped.admit_turn("newcomer").await,
-                Err(PlanLimit::Turns),
+                Err(PlanLimit::Turns.into()),
                 "the turn cap is the workspace's, whoever asks"
             );
 
@@ -2463,13 +2704,89 @@ pub(crate) mod plan_tests {
             assert_eq!(usage.admit_turn("regular").await, Ok(()));
             assert_eq!(
                 usage.admit_turn("newcomer").await,
-                Err(PlanLimit::ActiveUsers)
+                Err(PlanLimit::ActiveUsers.into())
             );
             assert_eq!(
                 usage.admit_turn("lapsed").await,
-                Err(PlanLimit::ActiveUsers),
+                Err(PlanLimit::ActiveUsers.into()),
                 "a user last seen before the month counts as new to it"
             );
+        })
+        .await;
+    }
+
+    /// The daily cap counts one user's turns since midnight UTC — not
+    /// yesterday's, not another user's, not the grader's — refuses at the
+    /// number, and is off at zero.
+    #[tokio::test]
+    async fn the_daily_cap_refuses_a_user_whose_turns_today_are_used() {
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            migrate(&pool).await;
+            let yesterday = (day_start(Utc::now()) - chrono::Duration::seconds(1)).to_rfc3339();
+            seed_turn(&pool, "busy", &this_month(), "turn").await;
+            seed_turn(&pool, "busy", &this_month(), "turn").await;
+            seed_turn(&pool, "busy", &this_month(), "grader").await;
+            seed_turn(&pool, "quiet", &this_month(), "turn").await;
+            seed_turn(&pool, "quiet", &yesterday, "turn").await;
+            seed_turn(&pool, "quiet", &yesterday, "turn").await;
+            let memory: Arc<dyn MemoryStore> = Arc::new(InMemoryStore::new());
+
+            let capped = plan_usage_daily(&pool, Plan::default(), Arc::clone(&memory), 2, 0);
+            assert_eq!(capped.admit_turn("busy").await, Err(TurnRefusal::UserDay));
+            assert_eq!(capped.admit_turn("quiet").await, Ok(()));
+            assert_eq!(capped.admit_turn("newcomer").await, Ok(()));
+
+            let uncapped = plan_usage_daily(&pool, Plan::default(), memory, 0, 0);
+            assert_eq!(uncapped.admit_turn("busy").await, Ok(()));
+        })
+        .await;
+    }
+
+    /// A plan cap still refuses first, under its own code.
+    #[tokio::test]
+    async fn the_plan_refuses_before_the_daily_cap() {
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            migrate(&pool).await;
+            seed_turn(&pool, "a", &this_month(), "turn").await;
+            let usage = plan_usage_daily(
+                &pool,
+                Plan {
+                    turns_per_month: Some(1),
+                    ..Plan::default()
+                },
+                Arc::new(InMemoryStore::new()),
+                1,
+                0,
+            );
+            let refused = usage.admit_turn("a").await.unwrap_err();
+            assert_eq!(refused, TurnRefusal::Plan(PlanLimit::Turns));
+            assert_eq!(refused.code(), PlanLimit::CODE);
+        })
+        .await;
+    }
+
+    /// The tenant's daily alarm counts every user's turns today and fires
+    /// once; it never refuses a turn.
+    #[tokio::test]
+    async fn the_daily_alarm_fires_once_and_admits_the_turn() {
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            migrate(&pool).await;
+            seed_turn(&pool, "a", &this_month(), "turn").await;
+            let usage =
+                plan_usage_daily(&pool, Plan::default(), Arc::new(InMemoryStore::new()), 0, 2);
+            assert_eq!(usage.admit_turn("a").await, Ok(()));
+            assert_eq!(*usage.alarmed_on.lock().unwrap(), None, "one turn of two");
+
+            seed_turn(&pool, "b", &this_month(), "turn").await;
+            usage.invalidate();
+            assert_eq!(usage.admit_turn("a").await, Ok(()));
+            let today = Utc::now().date_naive();
+            assert_eq!(*usage.alarmed_on.lock().unwrap(), Some(today));
+
+            seed_turn(&pool, "c", &this_month(), "turn").await;
+            usage.invalidate();
+            assert_eq!(usage.admit_turn("a").await, Ok(()));
+            assert_eq!(*usage.alarmed_on.lock().unwrap(), Some(today));
         })
         .await;
     }

@@ -171,13 +171,19 @@ export function Settings({ onLlmStatus }: { onLlmStatus: (s: api.LlmStatus) => v
             <input value={form.admin_session_hours} onChange={(e) => set("admin_session_hours", e.target.value)} inputMode="numeric" />
           </Section>
 
-          <Section title="Limits" blurb="This tenant's request and turn budgets. Each must be at least 1.">
+          <Section title="Limits" blurb="This tenant's request and turn budgets. Each must be at least 1, except the daily figures, where 0 means none.">
             <label>Requests per minute</label>
             <input value={form.rate_limit_per_min} onChange={(e) => set("rate_limit_per_min", e.target.value)} inputMode="numeric" />
             <label>Per-user requests per minute</label>
             <input value={form.user_rate_limit_per_min} onChange={(e) => set("user_rate_limit_per_min", e.target.value)} inputMode="numeric" />
             <label>Max concurrent turns</label>
             <input value={form.max_concurrent_turns} onChange={(e) => set("max_concurrent_turns", e.target.value)} inputMode="numeric" />
+            <label>Per-user concurrent turns</label>
+            <input value={form.user_max_concurrent_turns} onChange={(e) => set("user_max_concurrent_turns", e.target.value)} inputMode="numeric" />
+            <label>Per-user turns per day</label>
+            <input value={form.user_turns_per_day} onChange={(e) => set("user_turns_per_day", e.target.value)} inputMode="numeric" />
+            <label>Daily turn alarm</label>
+            <input value={form.turns_per_day_alarm} onChange={(e) => set("turns_per_day_alarm", e.target.value)} inputMode="numeric" />
           </Section>
 
           <Section title="Audit" blurb="Keep the tool evidence behind each answer, so an answer's grounding can be checked afterwards. Stores a second copy of tool results.">
