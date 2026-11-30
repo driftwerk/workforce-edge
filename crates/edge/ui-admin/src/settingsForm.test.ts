@@ -36,7 +36,14 @@ const view: SettingsView = {
     public_url: null,
     session_hours: 12,
   },
-  limits: { rate_limit_per_min: 120, user_rate_limit_per_min: 20, max_concurrent_turns: 8 },
+  limits: {
+    rate_limit_per_min: 120,
+    user_rate_limit_per_min: 20,
+    max_concurrent_turns: 8,
+    user_max_concurrent_turns: 2,
+    user_turns_per_day: 200,
+    turns_per_day_alarm: 0,
+  },
   audit: null,
   outbound: "public",
   llm_status: okStatus,
@@ -176,6 +183,24 @@ describe("settings form", () => {
     expect(out.body.grader?.sample_rate).toBe(0.5);
     expect(out.body.limits.max_concurrent_turns).toBe(3);
     expect(out.body.audit).toEqual({ enabled: true, retention_days: 30 });
+  });
+
+  it("round-trips the per-user turn caps, with 0 turning the daily ones off", () => {
+    const out = toUpdate({ ...toForm(view), user_max_concurrent_turns: "3", user_turns_per_day: "0", turns_per_day_alarm: "5000" }, view);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.body.limits).toEqual({
+      rate_limit_per_min: 120,
+      user_rate_limit_per_min: 20,
+      max_concurrent_turns: 8,
+      user_max_concurrent_turns: 3,
+      user_turns_per_day: 0,
+      turns_per_day_alarm: 5000,
+    });
+    expect(toUpdate({ ...toForm(view), user_max_concurrent_turns: "0" }, view)).toEqual({
+      ok: false,
+      error: "per-user concurrent turns must be a whole number ≥ 1",
+    });
   });
 
   it("refuses a limit under 1 before it reaches the server", () => {

@@ -12,7 +12,7 @@
 //! receives a minimal, redacted text stream — never tool names or internal
 //! activity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -448,39 +448,96 @@ impl MemoryStore for CappedMemory {
     }
 }
 
-/// The two ceilings a turn runs under: its tenant's share, and the process's
-/// total. A turn holds a permit from each for its whole run, so draining the
-/// global semaphore waits for every tenant's turns.
+/// What a customer told they already have too many turns running reads.
+const USER_BUSY_MESSAGE: &str =
+    "You already have replies in progress — wait for one to finish and try again.";
+
+/// Each signed-in user's running turns under one tenant, every agent's
+/// together, against the per-user ceiling. A user's semaphore lives while
+/// any of their turns holds a permit from it.
+pub struct UserTurns {
+    limit: usize,
+    running: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+impl UserTurns {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            running: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A place for one more of `owner`'s turns, or `None` at their ceiling.
+    fn try_acquire(&self, owner: &str) -> Option<OwnedSemaphorePermit> {
+        let semaphore = {
+            let mut running = self.running.lock().expect("user turn table");
+            running.retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
+            Arc::clone(
+                running
+                    .entry(owner.to_string())
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.limit))),
+            )
+        };
+        semaphore.try_acquire_owned().ok()
+    }
+}
+
+/// The ceilings a turn runs under: its user's, its tenant's share, and the
+/// process's total. A turn holds a permit from each for its whole run, so
+/// draining the global semaphore waits for every tenant's turns.
 #[derive(Clone)]
 pub struct TurnGate {
+    pub user: Arc<UserTurns>,
     pub tenant: Arc<Semaphore>,
     pub global: Arc<Semaphore>,
 }
 
-/// A running turn's place under both ceilings; released when dropped.
+/// A running turn's place under every ceiling; released when dropped.
 pub struct TurnPermit {
+    _user: OwnedSemaphorePermit,
     _tenant: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
 }
 
+/// Why a gate admitted no turn.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateRefusal {
+    /// The user already runs as many turns as they may.
+    UserBusy,
+    /// A semaphore was closed.
+    Closed,
+}
+
 impl TurnGate {
-    /// Wait for a place under the tenant's ceiling, then under the process's,
-    /// in that order: a tenant at its own limit never queues on the shared
-    /// one. `None` only if a semaphore was closed.
-    pub async fn acquire(&self) -> Option<TurnPermit> {
-        let tenant = Arc::clone(&self.tenant).acquire_owned().await.ok()?;
-        let global = Arc::clone(&self.global).acquire_owned().await.ok()?;
-        Some(TurnPermit {
+    /// Take a place under the user's ceiling without waiting — a user at it
+    /// is refused, not queued — then wait for one under the tenant's ceiling
+    /// and then the process's, in that order: a tenant at its own limit
+    /// never queues on the shared one.
+    pub async fn acquire(&self, owner: &str) -> Result<TurnPermit, GateRefusal> {
+        let user = self.user.try_acquire(owner).ok_or(GateRefusal::UserBusy)?;
+        let closed = |_| GateRefusal::Closed;
+        let tenant = Arc::clone(&self.tenant)
+            .acquire_owned()
+            .await
+            .map_err(closed)?;
+        let global = Arc::clone(&self.global)
+            .acquire_owned()
+            .await
+            .map_err(closed)?;
+        Ok(TurnPermit {
+            _user: user,
             _tenant: tenant,
             _global: global,
         })
     }
 
-    /// A gate whose process ceiling never binds, for tests of one tenant's
-    /// turn semantics.
+    /// A gate whose user and process ceilings never bind, for tests of one
+    /// tenant's turn semantics.
     #[cfg(test)]
     pub(crate) fn for_tests(tenant: Arc<Semaphore>) -> Self {
         Self {
+            user: Arc::new(UserTurns::new(Semaphore::MAX_PERMITS)),
             tenant,
             global: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
         }
@@ -946,11 +1003,25 @@ impl AgentHost {
 
         // Acquire the concurrency permits only now — after the interrupt has
         // freed the prior turn's — so an interrupt can preempt even when every
-        // permit is in use (e.g. max_concurrent_turns = 1). A closed semaphore
-        // (never, in practice) yields an already-closed receiver.
-        let Some(permit) = gate.acquire().await else {
-            let (_tx, rx) = mpsc::channel::<CustomerEvent>(1);
-            return rx;
+        // permit is in use (e.g. max_concurrent_turns = 1). A user at their own
+        // ceiling is told so; a closed semaphore (never, in practice) yields an
+        // already-closed receiver.
+        let permit = match gate.acquire(&req.owner).await {
+            Ok(permit) => permit,
+            Err(refused) => {
+                let (tx, rx) = mpsc::channel::<CustomerEvent>(1);
+                if refused == GateRefusal::UserBusy {
+                    tracing::warn!(
+                        agent = %self.agent.id,
+                        conversation = %conversation,
+                        "edge turn refused: the user's concurrent turn limit is reached"
+                    );
+                    let _ = tx.try_send(CustomerEvent::Error {
+                        message: USER_BUSY_MESSAGE.into(),
+                    });
+                }
+                return rx;
+            }
         };
 
         let (socket_tx, socket_rx) = mpsc::channel::<CustomerEvent>(64);
@@ -4960,6 +5031,100 @@ prompt = "Confirm."
         assert_eq!(host.active_turns.lock().unwrap().len(), 1);
     }
 
+    fn user_gate(limit: usize) -> TurnGate {
+        TurnGate {
+            user: Arc::new(UserTurns::new(limit)),
+            ..TurnGate::for_tests(Arc::new(Semaphore::new(8)))
+        }
+    }
+
+    fn req_as(owner: &str, conversation: &str) -> TurnRequest {
+        TurnRequest {
+            owner: owner.into(),
+            conversation: conversation.into(),
+            ..req()
+        }
+    }
+
+    /// At a ceiling of one, a user's second conversation is refused with a
+    /// busy error and holds nothing, while another user is admitted; a
+    /// detached turn keeps its place, and a finished one frees it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_user_at_their_ceiling_is_refused_another_conversation() {
+        let host = Arc::new(
+            AgentHost::for_test(
+                test_agent(),
+                Arc::new(BlockingProvider),
+                Arc::new(InMemorySessionStore::new()),
+            )
+            .tool_less(),
+        );
+        let gate = user_gate(1);
+        let first = host
+            .begin_turn(req_as("ext:realm:sub", "c1"), gate.clone())
+            .await;
+        drop(first);
+
+        let mut refused = host
+            .begin_turn(req_as("ext:realm:sub", "c2"), gate.clone())
+            .await;
+        match refused.recv().await {
+            Some(CustomerEvent::Error { message }) => assert_eq!(message, USER_BUSY_MESSAGE),
+            other => panic!("expected a busy error, got {other:?}"),
+        }
+        assert!(
+            refused.recv().await.is_none(),
+            "the refusal ends the stream"
+        );
+        assert_eq!(
+            gate.tenant.available_permits(),
+            7,
+            "the refusal holds nothing"
+        );
+
+        let mut other = host
+            .begin_turn(req_as("ext:realm:other", "c3"), gate.clone())
+            .await;
+        let first_event = other.recv().await;
+        assert!(
+            matches!(first_event, Some(CustomerEvent::Typing)),
+            "{first_event:?}"
+        );
+
+        let running = host
+            .active_turns
+            .lock()
+            .unwrap()
+            .remove(&turn_key("ext:realm:sub", "c1"))
+            .expect("the detached turn runs on");
+        running.cancel.cancel();
+        let task = running.task.lock().unwrap().take().expect("its task");
+        task.await.unwrap();
+        let mut admitted = host.begin_turn(req_as("ext:realm:sub", "c2"), gate).await;
+        assert!(matches!(admitted.recv().await, Some(CustomerEvent::Typing)));
+    }
+
+    /// A new message in the conversation already running replaces its turn
+    /// even at a ceiling of one: the interrupt frees the user's place first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupt_preempts_at_the_users_ceiling() {
+        let host = Arc::new(
+            AgentHost::for_test(
+                test_agent(),
+                Arc::new(BlockingProvider),
+                Arc::new(InMemorySessionStore::new()),
+            )
+            .tool_less(),
+        );
+        let gate = user_gate(1);
+        let mut first = host.begin_turn(req(), gate.clone()).await;
+        assert!(matches!(first.recv().await, Some(CustomerEvent::Typing)));
+        let mut second = tokio::time::timeout(Duration::from_secs(5), host.begin_turn(req(), gate))
+            .await
+            .expect("the interrupt was not held on the user's ceiling");
+        assert!(matches!(second.recv().await, Some(CustomerEvent::Typing)));
+    }
+
     /// Global 1, each tenant 2: the first tenant's turn takes the only global
     /// permit, so the second tenant waits on it — and while waiting holds
     /// nothing of its own tenant's.
@@ -4967,17 +5132,19 @@ prompt = "Confirm."
     async fn the_global_ceiling_admits_one_turn_across_tenants() {
         let global = Arc::new(Semaphore::new(1));
         let acme = TurnGate {
+            user: Arc::new(UserTurns::new(2)),
             tenant: Arc::new(Semaphore::new(2)),
             global: Arc::clone(&global),
         };
         let contoso = TurnGate {
+            user: Arc::new(UserTurns::new(2)),
             tenant: Arc::new(Semaphore::new(2)),
             global,
         };
-        let held = acme.acquire().await.expect("open gate");
+        let held = acme.acquire("ext:realm:sub").await.expect("open gate");
         assert_eq!(acme.tenant.available_permits(), 1);
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), contoso.acquire())
+            tokio::time::timeout(Duration::from_millis(100), contoso.acquire("ext:realm:sub"))
                 .await
                 .is_err(),
             "contoso waits on the global ceiling"
@@ -4988,10 +5155,11 @@ prompt = "Confirm."
             "an abandoned wait gave its tenant permit back"
         );
         drop(held);
-        let _admitted = tokio::time::timeout(Duration::from_secs(1), contoso.acquire())
-            .await
-            .expect("the global permit is free again")
-            .expect("open gate");
+        let _admitted =
+            tokio::time::timeout(Duration::from_secs(1), contoso.acquire("ext:realm:sub"))
+                .await
+                .expect("the global permit is free again")
+                .expect("open gate");
         assert_eq!(acme.tenant.available_permits(), 2);
         assert_eq!(contoso.tenant.available_permits(), 1);
     }

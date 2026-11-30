@@ -29,6 +29,9 @@ export interface SettingsForm {
   rate_limit_per_min: string;
   user_rate_limit_per_min: string;
   max_concurrent_turns: string;
+  user_max_concurrent_turns: string;
+  user_turns_per_day: string;
+  turns_per_day_alarm: string;
   audit_enabled: boolean;
   audit_retention_days: string;
 }
@@ -60,6 +63,9 @@ export function toForm(view: SettingsUpdate): SettingsForm {
     rate_limit_per_min: str(view.limits.rate_limit_per_min),
     user_rate_limit_per_min: str(view.limits.user_rate_limit_per_min),
     max_concurrent_turns: str(view.limits.max_concurrent_turns),
+    user_max_concurrent_turns: str(view.limits.user_max_concurrent_turns),
+    user_turns_per_day: str(view.limits.user_turns_per_day),
+    turns_per_day_alarm: str(view.limits.turns_per_day_alarm),
     audit_enabled: view.audit?.enabled ?? false,
     audit_retention_days: str(view.audit?.retention_days ?? 14),
   };
@@ -151,6 +157,9 @@ export function toUpdate(form: SettingsForm, base: SettingsUpdate): UpdateResult
         rate_limit_per_min: int("rate limit", form.rate_limit_per_min, 1),
         user_rate_limit_per_min: int("per-user rate limit", form.user_rate_limit_per_min, 1),
         max_concurrent_turns: int("max concurrent turns", form.max_concurrent_turns, 1),
+        user_max_concurrent_turns: int("per-user concurrent turns", form.user_max_concurrent_turns, 1),
+        user_turns_per_day: int("per-user turns per day", form.user_turns_per_day, 0),
+        turns_per_day_alarm: int("daily turn alarm", form.turns_per_day_alarm, 0),
       },
       audit: form.audit_enabled || base.audit
         ? { enabled: form.audit_enabled, retention_days: int("audit retention", form.audit_retention_days, 1) }

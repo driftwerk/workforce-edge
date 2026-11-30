@@ -23,7 +23,7 @@ use crate::config::{AuditConfig, DemoConfig, GitConfig, GraderConfig, LlmConfig}
 use crate::config_store::{
     EdgeAuditStore, EdgeConfigStore, EdgeOperatorStore, EdgePlaybookStore, EdgeRevisionStore,
 };
-use crate::host::AgentHost;
+use crate::host::{AgentHost, UserTurns};
 use crate::ingress::RateLimiter;
 use crate::knowledge::KnowledgeStore;
 use crate::outbound::OutboundPolicy;
@@ -51,6 +51,8 @@ pub struct TenantRuntime {
     /// This tenant's ceiling on concurrently-running turns, under the
     /// process-wide one.
     pub(crate) turn_limit: Arc<Semaphore>,
+    /// Each user's running turns, under the tenant's per-user ceiling.
+    pub(crate) user_turns: Arc<UserTurns>,
     /// The built-in manual test page; disabled (404) unless configured on.
     pub(crate) demo: DemoConfig,
     /// Operator auth; `None` ⇒ the whole admin surface is 404.
@@ -197,6 +199,7 @@ impl TenantRuntime {
         ));
         let plan_usage = Arc::new(PlanUsage::new(
             settings.plan.clone(),
+            &settings.limits,
             tenant.clone(),
             data_plane.tenants.clone(),
             Arc::clone(&data_plane.analytics),
@@ -456,6 +459,7 @@ impl TenantRuntime {
             )),
             login_limiter: RateLimiter::new(10, Duration::from_secs(60)),
             turn_limit: Arc::new(Semaphore::new(settings.limits.max_concurrent_turns.max(1))),
+            user_turns: Arc::new(UserTurns::new(settings.limits.user_max_concurrent_turns)),
             demo: settings.demo.clone(),
             admin,
             config_store,
@@ -532,6 +536,7 @@ impl TenantRuntime {
         ));
         let plan_usage = Arc::new(PlanUsage::new(
             settings.plan.clone(),
+            &settings.limits,
             tenant.clone(),
             pool.clone(),
             Arc::clone(&data_plane.analytics),
@@ -551,6 +556,7 @@ impl TenantRuntime {
             )),
             login_limiter: RateLimiter::new(10, Duration::from_secs(60)),
             turn_limit: Arc::new(Semaphore::new(settings.limits.max_concurrent_turns.max(1))),
+            user_turns: Arc::new(UserTurns::new(settings.limits.user_max_concurrent_turns)),
             demo: settings.demo.clone(),
             admin: settings
                 .admin_with_session_key(infra.session_root.as_deref())

@@ -691,6 +691,11 @@ export interface TenantLimits {
   rate_limit_per_min: number;
   user_rate_limit_per_min: number;
   max_concurrent_turns: number;
+  user_max_concurrent_turns: number;
+  /** 0 ⇒ no daily cap. */
+  user_turns_per_day: number;
+  /** 0 ⇒ no daily alarm. */
+  turns_per_day_alarm: number;
 }
 
 export interface AuditSettings {
