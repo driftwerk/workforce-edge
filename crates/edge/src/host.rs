@@ -502,7 +502,7 @@ pub struct TurnPermit {
 
 /// Why a gate admitted no turn.
 #[derive(Debug, PartialEq, Eq)]
-pub enum TurnRefused {
+pub enum GateRefusal {
     /// The user already runs as many turns as they may.
     UserBusy,
     /// A semaphore was closed.
@@ -514,9 +514,9 @@ impl TurnGate {
     /// is refused, not queued — then wait for one under the tenant's ceiling
     /// and then the process's, in that order: a tenant at its own limit
     /// never queues on the shared one.
-    pub async fn acquire(&self, owner: &str) -> Result<TurnPermit, TurnRefused> {
-        let user = self.user.try_acquire(owner).ok_or(TurnRefused::UserBusy)?;
-        let closed = |_| TurnRefused::Closed;
+    pub async fn acquire(&self, owner: &str) -> Result<TurnPermit, GateRefusal> {
+        let user = self.user.try_acquire(owner).ok_or(GateRefusal::UserBusy)?;
+        let closed = |_| GateRefusal::Closed;
         let tenant = Arc::clone(&self.tenant)
             .acquire_owned()
             .await
@@ -1010,7 +1010,7 @@ impl AgentHost {
             Ok(permit) => permit,
             Err(refused) => {
                 let (tx, rx) = mpsc::channel::<CustomerEvent>(1);
-                if refused == TurnRefused::UserBusy {
+                if refused == GateRefusal::UserBusy {
                     tracing::warn!(
                         agent = %self.agent.id,
                         conversation = %conversation,

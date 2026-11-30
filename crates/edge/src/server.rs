@@ -10695,6 +10695,27 @@ mod tenant_tests {
         SocketAddr,
         Arc<crate::analytics::EdgeAnalyticsStore>,
     ) {
+        served_with(
+            pool,
+            issuer,
+            TenantSettings {
+                plan,
+                ..TenantSettings::from_edge_toml(&edge_toml())
+            },
+        )
+        .await
+    }
+
+    /// [`served_on_plan`] on whole tenant settings.
+    async fn served_with(
+        pool: &workforce_postgres::PostgresPool,
+        issuer: &str,
+        settings: TenantSettings,
+    ) -> (
+        Arc<EdgeState>,
+        SocketAddr,
+        Arc<crate::analytics::EdgeAnalyticsStore>,
+    ) {
         let infra = Arc::new(SharedInfra::for_tests_on(pool.clone()));
         let analytics = Arc::new(crate::analytics::EdgeAnalyticsStore::new(
             crate::tenant::TenantPool::new(pool.clone()),
@@ -10715,10 +10736,6 @@ mod tenant_tests {
         )
         .tool_less()
         .with_analytics(Arc::clone(&analytics));
-        let settings = TenantSettings {
-            plan,
-            ..TenantSettings::from_edge_toml(&edge_toml())
-        };
         let runtime = TenantRuntime::for_tests(
             settings,
             HashMap::from([("support".to_string(), Arc::new(host))]),
@@ -10822,6 +10839,49 @@ mod tenant_tests {
                 next_frame(&mut socket).await["type"],
                 "typing",
                 "the turn started"
+            );
+        })
+        .await;
+    }
+
+    /// A customer whose turns today are used is told on the socket with the
+    /// `daily_limit` code, and nothing is recorded for the refused turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_at_their_daily_cap_gets_the_daily_limit_frame() {
+        use crate::tenant::{day_start, plan_tests, TurnRefusal};
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            plan_tests::migrate(&pool).await;
+            let (_idp, issuer) = mock_idp().await;
+            let now = chrono::Utc::now().to_rfc3339();
+            plan_tests::seed_turn(&pool, &external_owner(&issuer, "cust-1"), &now, "turn").await;
+            let defaults = TenantSettings::from_edge_toml(&edge_toml());
+            let settings = TenantSettings {
+                limits: crate::tenant::TenantLimits {
+                    user_turns_per_day: 1,
+                    ..defaults.limits
+                },
+                ..defaults
+            };
+            let (_state, addr, analytics) = served_with(&pool, &issuer, settings).await;
+            let path = format!("/public/ws/support?token={}", customer_token(&issuer));
+            let mut socket = connect(addr, "edge.test", &path).await;
+            assert_eq!(next_frame(&mut socket).await["type"], "connected");
+
+            send_chat(&mut socket, "hello").await;
+            let frame = next_frame(&mut socket).await;
+            assert_eq!(frame["type"], "error", "{frame}");
+            assert_eq!(frame["code"], TurnRefusal::UserDay.code());
+            assert_eq!(frame["content"], TurnRefusal::UserDay.message());
+            assert_eq!(
+                analytics
+                    .turns_since(day_start(chrono::Utc::now()), None)
+                    .await
+                    .unwrap(),
+                1,
+                "only the seeded turn: the refused one recorded nothing"
             );
         })
         .await;
