@@ -4,17 +4,23 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName};
+use eyre::Result;
 use ipnetwork::IpNetwork;
 
+use crate::config::ServerConfig;
+
 /// Hard cap on tracked source IPs, so an unauthenticated spray of distinct
-/// addresses (e.g. an IPv6 /64) can't grow the map without bound. Once full,
-/// a not-yet-seen IP is treated as over-limit — bounding memory without
-/// affecting IPs already inside their window.
+/// addresses can't grow the map without bound. An IPv6 client is tracked by
+/// its /64 ([`TrustedProxies::limit_key`]), so a spray needs that many
+/// networks, not addresses. Once full, a not-yet-seen IP is treated as
+/// over-limit — bounding memory without affecting IPs already inside their
+/// window.
 const MAX_TRACKED_IPS: usize = 100_000;
 
 /// Cap on tracked signed-in users.
@@ -93,63 +99,137 @@ impl<K: Eq + Hash> RateLimiter<K> {
     }
 }
 
-/// The real client IP for `peer`, honouring `X-Forwarded-For` only when the
-/// socket peer is itself a trusted proxy. Walks the header right-to-left and
-/// returns the first hop that is not a trusted proxy — the address the
-/// outermost trusted proxy actually accepted the connection from — so a client
-/// can't spoof its way past the limiter by pre-seeding `X-Forwarded-For`.
-pub fn client_ip(trusted: &[IpNetwork], headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
-    let peer = peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    if !is_trusted(trusted, peer) {
-        return peer;
-    }
-    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        for hop in forwarded.split(',').rev() {
-            if let Ok(ip) = hop.trim().parse::<IpAddr>() {
-                if !is_trusted(trusted, ip) {
-                    return ip;
-                }
-            }
-        }
-    }
-    peer
+/// Which peers may say who the client is, and how they say it.
+///
+/// Forwarded addresses are believed only when the socket peer is one of the
+/// `[server] trusted_proxies`. A proxy chain appends to `X-Forwarded-For`, so
+/// its leftmost entries are whatever the client sent; the header is read right
+/// to left and the first hop that is not a trusted proxy is the client. A
+/// `client_address_header` (e.g. `CF-Connecting-IP`) is read before it. A
+/// forwarded loopback or unspecified address is never believed.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedProxies {
+    networks: Vec<IpNetwork>,
+    client_address_header: Option<HeaderName>,
 }
 
-fn is_trusted(trusted: &[IpNetwork], ip: IpAddr) -> bool {
-    trusted.iter().any(|net| net.contains(ip))
+impl TrustedProxies {
+    /// The forwarding settings of the `[server]` table, refused as
+    /// [`ServerConfig::client_address_header_name`] refuses them.
+    pub fn from_server(server: &ServerConfig) -> Result<Self> {
+        Ok(Self {
+            client_address_header: server.client_address_header_name()?,
+            networks: server.trusted_proxies.clone(),
+        })
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.networks.iter().any(|net| net.contains(ip))
+    }
+
+    /// The address the per-IP limiters key on: the client behind `peer`, with
+    /// an IPv6 client widened to its /64, which one client holds whole.
+    pub fn limit_key(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
+        match self.client_ip(headers, peer) {
+            IpAddr::V6(ip) if !ip.is_loopback() => {
+                IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64)))
+            }
+            ip => ip,
+        }
+    }
+
+    /// The client behind `peer`, the socket the request arrived on.
+    ///
+    /// An untrusted peer is the client, whatever its headers say. A trusted
+    /// peer's `client_address_header` is taken when it holds one address;
+    /// otherwise `X-Forwarded-For` is walked right to left past trusted hops.
+    /// A hop that is not an address ends the walk at the nearest hop already
+    /// vouched for, and a chain of trusted hops resolves to its leftmost.
+    /// Without a peer every request shares the unspecified address.
+    fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> IpAddr {
+        let peer = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| {
+            peer.to_canonical()
+        });
+        if !self.contains(peer) {
+            return peer;
+        }
+        self.client_address_header
+            .as_ref()
+            .and_then(|name| single_address(headers, name))
+            .unwrap_or_else(|| self.forwarded_client(headers, peer))
+    }
+
+    fn forwarded_client(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+        let walk = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .flat_map(|line| match line.to_str() {
+                Ok(line) => line.split(',').rev().map(parse_address).collect(),
+                Err(_) => vec![None],
+            })
+            .try_fold(peer, |nearest, hop| match hop {
+                Some(ip) if self.contains(ip) => ControlFlow::Continue(ip),
+                Some(ip) => ControlFlow::Break(ip),
+                None => ControlFlow::Break(nearest),
+            });
+        match walk {
+            ControlFlow::Continue(ip) | ControlFlow::Break(ip) => ip,
+        }
+    }
+
+    /// The scheme a trusted peer says the client used, from
+    /// `X-Forwarded-Proto`; `None` from any other peer.
+    pub fn forwarded_proto<'h>(
+        &self,
+        headers: &'h HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Option<&'h str> {
+        peer.filter(|peer| self.contains(*peer))
+            .and_then(|_| headers.get("x-forwarded-proto"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next_back())
+            .map(str::trim)
+            .filter(|proto| matches!(*proto, "http" | "https"))
+    }
 }
 
 /// The hostname a request was addressed to, as the tenant registry keys it:
-/// lowercase, without a port. `X-Forwarded-Host` is honoured only when the
-/// socket peer is a trusted proxy — the same rule as [`client_ip`], so a
-/// direct client cannot pick its tenant by header. `None` when the request
-/// names no host at all.
-pub fn request_host(
-    trusted: &[IpNetwork],
-    headers: &HeaderMap,
-    peer: Option<IpAddr>,
-) -> Option<String> {
-    let forwarded = peer
-        .filter(|peer| is_trusted(trusted, *peer))
-        .and_then(|_| headers.get("x-forwarded-host"))
+/// lowercase, without a port. Only `Host` names it: every proxy in front of
+/// the edge passes `Host` through, while `X-Forwarded-Host` is whatever the
+/// client sent wherever a proxy does not overwrite it, so honouring it would
+/// let a client pick its tenant past the front door's host rules. `None` when
+/// the request names no host at all.
+pub fn request_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        // A proxy chain appends; the first entry is the host the client asked for.
-        .and_then(|v| v.split(',').next())
         .map(str::trim)
-        .filter(|h| !h.is_empty());
-    let raw = forwarded.or_else(|| {
-        headers
-            .get(axum::http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-    })?;
+        .filter(|h| !h.is_empty())?;
     let without_port = match raw.strip_prefix('[') {
         // An IPv6 literal keeps its brackets; only a port after them goes.
         Some(_) => raw.find(']').map_or(raw, |end| &raw[..=end]),
         None => raw.rsplit_once(':').map_or(raw, |(host, _port)| host),
     };
     Some(without_port.to_ascii_lowercase())
+}
+
+fn single_address(headers: &HeaderMap, name: &HeaderName) -> Option<IpAddr> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok().and_then(parse_address),
+        _ => None,
+    }
+}
+
+fn parse_address(raw: &str) -> Option<IpAddr> {
+    let raw = raw.trim();
+    raw.parse::<IpAddr>()
+        .or_else(|_| raw.parse::<SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
 }
 
 /// The bearer from `Authorization: Bearer …`, falling back to a query-string
@@ -181,34 +261,32 @@ pub(crate) fn digests_match(a: &TokenDigest, b: &TokenDigest) -> bool {
 
 pub use workforce_memory::edge_owner::{external_owner, is_customer_owner};
 
-/// Parse the configured trusted-proxy CIDRs, skipping (with a warning) any that
-/// don't parse so one typo can't silently disable proxy handling.
-pub fn parse_trusted_proxies(values: &[String]) -> Vec<IpNetwork> {
-    values
-        .iter()
-        .filter_map(|raw| match raw.parse::<IpNetwork>() {
-            Ok(net) if net.prefix() == 0 => {
-                tracing::warn!(
-                    value = %raw,
-                    "refusing a /0 trusted_proxy — it would trust every peer's X-Forwarded-For and defeat the rate limiter"
-                );
-                None
-            }
-            Ok(net) => Some(net),
-            Err(e) => {
-                tracing::warn!(value = %raw, error = %e, "ignoring invalid trusted_proxy CIDR");
-                None
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    fn proxies(networks: &[&str], header: Option<&str>) -> TrustedProxies {
+        TrustedProxies {
+            networks: networks.iter().map(|net| net.parse().unwrap()).collect(),
+            client_address_header: header
+                .map(|name| HeaderName::from_bytes(name.as_bytes()).unwrap()),
+        }
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| (HeaderName::from_static(name), value.parse().unwrap()))
+            .collect()
+    }
+
+    fn resolve(proxies: &TrustedProxies, peer: &str, pairs: &[(&'static str, &str)]) -> IpAddr {
+        proxies.client_ip(&headers(pairs), Some(ip(peer)))
     }
 
     #[test]
@@ -242,39 +320,260 @@ mod tests {
     }
 
     #[test]
-    fn direct_peer_is_used_when_untrusted() {
-        let trusted = parse_trusted_proxies(&["10.0.0.0/8".into()]);
-        let headers = HeaderMap::new();
-        // A direct (untrusted) peer is taken from the socket, XFF ignored.
+    fn no_trusted_proxies_means_the_peer_is_always_the_client() {
+        let proxies = TrustedProxies::default();
+        let pairs = [("x-forwarded-for", "203.0.113.7")];
+        assert_eq!(resolve(&proxies, "10.0.0.1", &pairs), ip("10.0.0.1"));
+    }
+
+    #[test]
+    fn an_untrusted_peer_is_the_client_whatever_its_headers_claim() {
+        let proxies = proxies(&["10.0.0.0/8"], Some("cf-connecting-ip"));
+        let pairs = [
+            ("x-forwarded-for", "1.2.3.4, 10.0.0.1"),
+            ("cf-connecting-ip", "5.6.7.8"),
+        ];
         assert_eq!(
-            client_ip(&trusted, &headers, Some(ip("203.0.113.9"))),
-            ip("203.0.113.9")
+            resolve(&proxies, "198.51.100.5", &pairs),
+            ip("198.51.100.5")
         );
     }
 
     #[test]
-    fn trusted_proxy_uses_rightmost_untrusted_forwarded_hop() {
-        let trusted = parse_trusted_proxies(&["10.0.0.0/8".into()]);
-        let mut headers = HeaderMap::new();
-        headers.insert(
+    fn a_forged_leftmost_hop_loses_to_the_address_the_proxy_appended() {
+        let proxies = proxies(&["172.31.0.0/16"], None);
+        let pairs = [("x-forwarded-for", "9.9.9.9, 203.0.113.7")];
+        assert_eq!(resolve(&proxies, "172.31.8.9", &pairs), ip("203.0.113.7"));
+    }
+
+    #[test]
+    fn a_multi_hop_chain_skips_every_trusted_hop_from_the_right() {
+        let proxies = proxies(&["10.0.0.0/8", "172.31.0.0/16"], None);
+        let pairs = [(
             "x-forwarded-for",
-            "203.0.113.1, 198.51.100.2, 10.0.0.5".parse().unwrap(),
-        );
-        // Peer is a trusted proxy (10.x); the rightmost non-trusted hop wins.
+            "9.9.9.9, 203.0.113.7, 172.31.2.2, 10.1.1.1",
+        )];
+        assert_eq!(resolve(&proxies, "10.0.0.5", &pairs), ip("203.0.113.7"));
+    }
+
+    #[test]
+    fn repeated_forwarded_lines_are_read_as_one_list_in_order() {
+        let proxies = proxies(&["172.31.0.0/16"], None);
+        let pairs = [
+            ("x-forwarded-for", "9.9.9.9"),
+            ("x-forwarded-for", "203.0.113.7, 172.31.2.2"),
+        ];
+        assert_eq!(resolve(&proxies, "172.31.8.9", &pairs), ip("203.0.113.7"));
+        let appended = [
+            ("x-forwarded-for", "9.9.9.9"),
+            ("x-forwarded-for", "203.0.113.7"),
+        ];
         assert_eq!(
-            client_ip(&trusted, &headers, Some(ip("10.0.0.9"))),
-            ip("198.51.100.2")
+            resolve(&proxies, "172.31.8.9", &appended),
+            ip("203.0.113.7"),
+            "a line a proxy appended is read before the line the client sent"
+        );
+    }
+
+    #[test]
+    fn a_garbled_hop_ends_the_walk_at_the_nearest_vouched_for_address() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let cases = [
+            ("9.9.9.9, not-an-ip", "10.0.0.5"),
+            ("9.9.9.9, , 10.2.2.2", "10.2.2.2"),
+            ("9.9.9.9,", "10.0.0.5"),
+            ("not-an-ip", "10.0.0.5"),
+        ];
+        for (xff, expected) in cases {
+            let pairs = [("x-forwarded-for", xff)];
+            assert_eq!(resolve(&proxies, "10.0.0.5", &pairs), ip(expected), "{xff}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_text_is_a_garbled_hop() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let mut headers = headers(&[("x-forwarded-for", "9.9.9.9")]);
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff10.2.2.2").unwrap(),
+        );
+        headers.append("x-forwarded-for", "10.3.3.3".parse().unwrap());
+        assert_eq!(
+            proxies.client_ip(&headers, Some(ip("10.0.0.5"))),
+            ip("10.3.3.3")
+        );
+    }
+
+    #[test]
+    fn a_chain_of_trusted_hops_resolves_to_its_leftmost() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let pairs = [("x-forwarded-for", "10.9.9.9, 10.1.1.1")];
+        assert_eq!(resolve(&proxies, "10.0.0.5", &pairs), ip("10.9.9.9"));
+        assert_eq!(resolve(&proxies, "10.0.0.5", &[]), ip("10.0.0.5"));
+    }
+
+    #[test]
+    fn hops_with_ports_and_mapped_addresses_are_read_as_their_addresses() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let pairs = [(
+            "x-forwarded-for",
+            "203.0.113.7:51000, [::ffff:10.1.1.1]:443",
+        )];
+        assert_eq!(
+            resolve(&proxies, "::ffff:10.0.0.5", &pairs),
+            ip("203.0.113.7")
+        );
+        let pairs = [("x-forwarded-for", "[2001:db8::7]:51000")];
+        assert_eq!(resolve(&proxies, "10.0.0.5", &pairs), ip("2001:db8::7"));
+    }
+
+    #[test]
+    fn a_trusted_peers_client_address_header_wins_over_the_forwarded_chain() {
+        let proxies = proxies(&["172.31.0.0/16"], Some("CF-Connecting-IP"));
+        let pairs = [
+            ("x-forwarded-for", "9.9.9.9, 203.0.113.7, 104.16.0.1"),
+            ("cf-connecting-ip", " 203.0.113.7 "),
+        ];
+        assert_eq!(resolve(&proxies, "172.31.8.9", &pairs), ip("203.0.113.7"));
+    }
+
+    #[test]
+    fn a_missing_repeated_or_garbled_client_address_header_falls_back_to_the_chain() {
+        let proxies = proxies(&["172.31.0.0/16"], Some("cf-connecting-ip"));
+        let xff = ("x-forwarded-for", "9.9.9.9, 198.51.100.5");
+        let cases: [&[(&'static str, &str)]; 4] = [
+            &[xff],
+            &[
+                xff,
+                ("cf-connecting-ip", "1.1.1.1"),
+                ("cf-connecting-ip", "2.2.2.2"),
+            ],
+            &[xff, ("cf-connecting-ip", "1.1.1.1, 2.2.2.2")],
+            &[xff, ("cf-connecting-ip", "unknown")],
+        ];
+        for pairs in cases {
+            assert_eq!(
+                resolve(&proxies, "172.31.8.9", pairs),
+                ip("198.51.100.5"),
+                "{pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forwarded_loopback_or_unspecified_address_is_never_believed() {
+        let proxies = proxies(&["10.0.0.0/8"], Some("cf-connecting-ip"));
+        for forged in [
+            "127.0.0.1",
+            "127.8.8.8",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+        ] {
+            let xff = [("x-forwarded-for", forged)];
+            assert_eq!(
+                resolve(&proxies, "10.0.0.5", &xff),
+                ip("10.0.0.5"),
+                "{forged}"
+            );
+            let both = [
+                ("x-forwarded-for", "203.0.113.7"),
+                ("cf-connecting-ip", forged),
+            ];
+            assert_eq!(
+                resolve(&proxies, "10.0.0.5", &both),
+                ip("203.0.113.7"),
+                "{forged}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_peer_every_request_shares_the_unspecified_address() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let headers = headers(&[("x-forwarded-for", "203.0.113.7")]);
+        assert_eq!(
+            proxies.limit_key(&headers, None),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+    }
+
+    #[test]
+    fn an_ipv6_client_is_limited_by_its_slash_64() {
+        let proxies = proxies(&["10.0.0.0/8"], Some("cf-connecting-ip"));
+        let key = |client: &str| {
+            proxies.limit_key(
+                &headers(&[("cf-connecting-ip", client)]),
+                Some(ip("10.0.0.5")),
+            )
+        };
+        assert_eq!(key("2001:db8:1:2:aaaa::1"), ip("2001:db8:1:2::"));
+        assert_eq!(key("2001:db8:1:2:bbbb::9"), key("2001:db8:1:2:aaaa::1"));
+        assert_ne!(key("2001:db8:1:3::1"), key("2001:db8:1:2::1"));
+        assert_eq!(key("::ffff:203.0.113.7"), ip("203.0.113.7"));
+        assert_eq!(
+            proxies.limit_key(&HeaderMap::new(), Some(ip("2001:db8::7"))),
+            ip("2001:db8::")
+        );
+        assert!(proxies
+            .limit_key(&HeaderMap::new(), Some(ip("::1")))
+            .is_loopback());
+    }
+
+    #[test]
+    fn one_slash_64_shares_a_bucket_and_fills_one_tracked_slot() {
+        let limiter = RateLimiter::with_capacity(1, Duration::from_secs(60), 1);
+        let key =
+            |peer: &str| TrustedProxies::default().limit_key(&HeaderMap::new(), Some(ip(peer)));
+        assert!(limiter.check(key("2001:db8:1:2::1")));
+        assert!(
+            !limiter.check(key("2001:db8:1:2:ffff::9")),
+            "a second address in the same /64 spends the same budget"
+        );
+        assert!(
+            !limiter.check(key("2001:db8:1:3::1")),
+            "another /64 needs a tracked slot of its own"
+        );
+    }
+
+    #[test]
+    fn a_mapped_peer_is_trusted_as_the_ipv4_address_it_carries() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let pairs = [
+            ("x-forwarded-for", "203.0.113.7"),
+            ("x-forwarded-proto", "http"),
+        ];
+        let peer = Some(ip("::ffff:10.0.0.5"));
+        assert_eq!(proxies.limit_key(&headers(&pairs), peer), ip("203.0.113.7"));
+        assert_eq!(
+            proxies.forwarded_proto(&headers(&pairs), peer),
+            Some("http")
+        );
+    }
+
+    #[test]
+    fn the_forwarded_scheme_is_believed_only_from_a_trusted_peer() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let proto = |value: &str, peer: &str| {
+            proxies
+                .forwarded_proto(&headers(&[("x-forwarded-proto", value)]), Some(ip(peer)))
+                .map(str::to_string)
+        };
+        assert_eq!(proto("https", "10.0.0.5").as_deref(), Some("https"));
+        assert_eq!(proto("http, https", "10.0.0.5").as_deref(), Some("https"));
+        assert_eq!(proto("http", "203.0.113.9"), None);
+        assert_eq!(proto("javascript", "10.0.0.5"), None);
+        assert_eq!(
+            proxies.forwarded_proto(&HeaderMap::new(), Some(ip("10.0.0.5"))),
+            None
         );
     }
 
     #[test]
     fn request_host_is_lowercase_without_a_port() {
-        let trusted = parse_trusted_proxies(&["10.0.0.0/8".into()]);
-        let host = |value: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", value.parse().unwrap());
-            request_host(&trusted, &headers, Some(ip("203.0.113.9")))
-        };
+        let host = |value: &str| request_host(&headers(&[("host", value)]));
         assert_eq!(
             host("Acme.Marrilo.com:443").as_deref(),
             Some("acme.marrilo.com")
@@ -286,42 +585,22 @@ mod tests {
         assert_eq!(host("[::1]:8080").as_deref(), Some("[::1]"));
         assert_eq!(host("   ").as_deref(), None);
         assert_eq!(
-            request_host(&trusted, &HeaderMap::new(), Some(ip("203.0.113.9"))),
+            request_host(&HeaderMap::new()),
             None,
             "no host header, no host"
         );
     }
 
     #[test]
-    fn forwarded_host_is_honoured_only_from_a_trusted_proxy() {
-        let trusted = parse_trusted_proxies(&["10.0.0.0/8".into()]);
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "edge.internal:8080".parse().unwrap());
-        headers.insert(
-            "x-forwarded-host",
-            "Acme.Marrilo.com, edge.internal".parse().unwrap(),
-        );
+    fn a_forwarded_host_never_picks_the_tenant() {
+        let pairs = [
+            ("host", "edge.internal:8080"),
+            ("x-forwarded-host", "Acme.Marrilo.com"),
+        ];
         assert_eq!(
-            request_host(&trusted, &headers, Some(ip("10.0.0.5"))).as_deref(),
-            Some("acme.marrilo.com"),
-            "behind the proxy, the client's host is the first forwarded entry"
-        );
-        assert_eq!(
-            request_host(&trusted, &headers, Some(ip("203.0.113.9"))).as_deref(),
+            request_host(&headers(&pairs)).as_deref(),
             Some("edge.internal"),
-            "a direct client cannot pick its tenant by header"
-        );
-    }
-
-    #[test]
-    fn spoofed_forwarded_header_from_direct_client_is_ignored() {
-        let trusted = parse_trusted_proxies(&["10.0.0.0/8".into()]);
-        let mut headers = HeaderMap::new();
-        // An untrusted client pre-seeds XFF to look like someone else.
-        headers.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
-        assert_eq!(
-            client_ip(&trusted, &headers, Some(ip("203.0.113.9"))),
-            ip("203.0.113.9")
+            "an ALB passes a client's X-Forwarded-Host through untouched"
         );
     }
 }

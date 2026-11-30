@@ -20,7 +20,6 @@ use axum::Router;
 use eyre::{Result, WrapErr};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
-use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, Semaphore};
@@ -38,7 +37,7 @@ use crate::git_config::{self, Expansion};
 use crate::host::{AgentHost, CustomerEvent, TurnGate, TurnRequest};
 use workforce_common::session::MessageRole;
 
-use crate::ingress::{bearer_token, client_ip, external_owner, request_host, RateLimiter};
+use crate::ingress::{bearer_token, external_owner, request_host, RateLimiter, TrustedProxies};
 use crate::mcp::TokenCell;
 use crate::outbound::OutboundPolicy;
 use crate::runtime::{Retirement, TenantRuntime};
@@ -587,7 +586,7 @@ impl EdgeState {
     }
 
     /// Proxy hops trusted to set the forwarded client address and host.
-    pub fn trusted_proxies(&self) -> &[IpNetwork] {
+    pub fn trusted_proxies(&self) -> &TrustedProxies {
         &self.infra.trusted_proxies
     }
 
@@ -823,7 +822,7 @@ fn origin_permitted(embed: &crate::agent::EmbedSettings, origin: Option<&str>) -
 /// the browser.
 pub(crate) async fn authenticate(
     tenant: &Arc<TenantRuntime>,
-    trusted: &[IpNetwork],
+    trusted: &TrustedProxies,
     agent_id: &str,
     headers: &HeaderMap,
     query_token: Option<&str>,
@@ -831,7 +830,7 @@ pub(crate) async fn authenticate(
 ) -> Result<Caller, StatusCode> {
     // Per-IP limit FIRST — before the registry lookup and the Keycloak crypto —
     // so an unauthenticated flood can't burn signature-verifies or runs.
-    let ip = client_ip(trusted, headers, peer.map(|p| p.ip()));
+    let ip = trusted.limit_key(headers, peer.map(|p| p.ip()));
     if !tenant.rate_limiter.check(ip) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -884,7 +883,7 @@ async fn public_widget(
         Err(TenantRejection::Suspended(message)) => return suspended_loader(&message),
         Err(unknown) => return unknown.into_response(),
     };
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.rate_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -989,7 +988,7 @@ async fn public_demo(
     State(state): State<Arc<EdgeState>>,
     ServedTenant(tenant): ServedTenant,
 ) -> Response {
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.rate_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -2371,7 +2370,7 @@ async fn admin_login(
     if tenant.admin.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -2421,7 +2420,7 @@ async fn admin_login_oidc(
     let Some(auth) = tenant.admin.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -2460,12 +2459,17 @@ async fn admin_login_oidc(
 const OIDC_FLOW_COOKIE: &str = "wf_admin_oidc_flow";
 
 /// The `redirect_uri` the IdP will call back — from configured `public_url`, else
-/// derived from the forwarded host. Must EXACTLY match what the IdP registered.
-fn oidc_redirect_uri(auth: &crate::admin::AdminAuth, headers: &HeaderMap) -> String {
+/// derived from the request's `Host` and the scheme a trusted proxy names.
+/// Must EXACTLY match what the IdP registered.
+fn oidc_redirect_uri(
+    auth: &crate::admin::AdminAuth,
+    trusted: &TrustedProxies,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> String {
     let base = auth.public_url().map(str::to_string).unwrap_or_else(|| {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
+        let proto = trusted
+            .forwarded_proto(headers, Some(peer.ip()))
             .unwrap_or("https");
         let host = headers
             .get(header::HOST)
@@ -2532,7 +2536,7 @@ async fn admin_login_oidc_start(
     if auth.oidc_mode() != Some(crate::admin::OidcMode::Redirect) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -2551,7 +2555,7 @@ async fn admin_login_oidc_start(
     let pkce = crate::oidc::pkce();
     let st = crate::oidc::random_token();
     let nonce = crate::oidc::random_token();
-    let redirect_uri = oidc_redirect_uri(auth, &headers);
+    let redirect_uri = oidc_redirect_uri(auth, state.trusted_proxies(), &headers, peer);
     let flow = crate::oidc::FlowState {
         state: st.clone(),
         verifier: pkce.verifier,
@@ -2608,7 +2612,7 @@ async fn admin_login_oidc_callback(
     // Only THEN spend rate-limit budget: a holder of a valid (signed) flow cookie
     // could otherwise replay the callback to drive unbounded outbound IdP calls
     // (discovery + code exchange) for the cookie's 10-minute life.
-    let ip = client_ip(state.trusted_proxies(), &headers, Some(peer.ip()));
+    let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
     if !tenant.login_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -2627,7 +2631,7 @@ async fn admin_login_oidc_callback(
     let (Some(issuer), Some(client_id)) = (auth.oidc_issuer(), auth.oidc_client_id()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let redirect_uri = oidc_redirect_uri(auth, &headers);
+    let redirect_uri = oidc_redirect_uri(auth, state.trusted_proxies(), &headers, peer);
     let endpoints = match crate::keycloak::discover_endpoints_with(issuer, tenant.outbound()).await
     {
         Ok(e) => e,
@@ -2733,11 +2737,7 @@ async fn admin_guard(
             // is host-only, but every tenant's host is same-site with the
             // others' and the platform's, so a page on one could POST to
             // another with the cookie attached. See `csrf_allows`.
-            let peer = parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip());
-            let host = request_host(state.trusted_proxies(), &parts.headers, peer);
+            let host = request_host(&parts.headers);
             let own_origin = |origin: &str| {
                 host.as_deref()
                     .is_some_and(|host| crate::admin::origin_is_host(origin, host))
@@ -6009,11 +6009,7 @@ pub fn router(state: Arc<EdgeState>) -> Router {
                 // The tenant comes from the host, as it does for the handler
                 // behind the preflight; a host that names no tenant admits
                 // no origin.
-                let peer = parts
-                    .extensions
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|c| c.0.ip());
-                let host = request_host(cors_state.trusted_proxies(), &parts.headers, peer);
+                let host = request_host(&parts.headers);
                 let Resolved::Tenant(tenant) =
                     cors_state.resolve(host.as_deref().unwrap_or_default())
                 else {
@@ -7779,10 +7775,17 @@ mod tenant_tests {
             OutboundPolicy::Public,
             &infra,
         );
-        let refused = authenticate(&public, &[], "support", &headers, Some(&token), None)
-            .await
-            .err()
-            .expect("a loopback http issuer is refused under public");
+        let refused = authenticate(
+            &public,
+            &TrustedProxies::default(),
+            "support",
+            &headers,
+            Some(&token),
+            None,
+        )
+        .await
+        .err()
+        .expect("a loopback http issuer is refused under public");
         assert_eq!(refused, StatusCode::UNAUTHORIZED);
         assert!(
             idp.received_requests().await.unwrap().is_empty(),
@@ -7796,9 +7799,16 @@ mod tenant_tests {
             OutboundPolicy::Private,
             &infra,
         );
-        let caller = authenticate(&private, &[], "support", &headers, Some(&token), None)
-            .await
-            .expect("verified against the in-cluster issuer");
+        let caller = authenticate(
+            &private,
+            &TrustedProxies::default(),
+            "support",
+            &headers,
+            Some(&token),
+            None,
+        )
+        .await
+        .expect("verified against the in-cluster issuer");
         assert_eq!(caller.owner, external_owner(&issuer, "cust-1"));
         assert!(
             !idp.received_requests().await.unwrap().is_empty(),

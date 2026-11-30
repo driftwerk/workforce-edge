@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
+use axum::http::HeaderName;
 use eyre::{Result, WrapErr};
+use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use workforce_agent::llm::provider::ProviderKind;
 
@@ -372,10 +374,21 @@ fn default_artifact_ttl_secs() -> u64 {
 pub struct ServerConfig {
     /// Address the public + admin router binds to, e.g. `0.0.0.0:8080`.
     pub bind: String,
-    /// Proxy hops trusted to set `X-Forwarded-For`, so per-IP rate limiting
-    /// keys on the real client address rather than the proxy's.
+    /// Proxy hops (single IPs or CIDR blocks) trusted to say who the client
+    /// is, so per-IP rate limiting keys on the real client address rather than
+    /// the proxy's. Every `X-Forwarded-For` line is read right to left and the
+    /// first hop outside this list is the client; a hop that is not an address
+    /// stops the walk at the nearest one already vouched for. A `/0`, or an
+    /// IPv4 network written as IPv6, is refused.
     #[serde(default)]
-    pub trusted_proxies: Vec<String>,
+    pub trusted_proxies: Vec<IpNetwork>,
+    /// A header a trusted proxy sets to the client's address on its own
+    /// (e.g. `CF-Connecting-IP`), read before `X-Forwarded-For` and only when
+    /// the socket peer is in `trusted_proxies` and the header holds exactly
+    /// one address. Set it only when no client can reach those proxies
+    /// without the header being overwritten.
+    #[serde(default)]
+    pub client_address_header: Option<String>,
     /// Per-IP public request budget per minute.
     ///
     /// A FLOOD GUARD, not a fair-use limit: it is checked before any crypto so an
@@ -438,6 +451,40 @@ pub struct ServerConfig {
     /// stored `outbound` on the tenant's settings row overrides this.
     #[serde(default)]
     pub default_outbound: OutboundPolicy,
+}
+
+impl ServerConfig {
+    /// `client_address_header` as a header name, when one is set, once the
+    /// forwarding settings are known to be safe: a `/0` would let any client
+    /// choose its own address, and an IPv4 network written as IPv6 could
+    /// never match a peer.
+    pub fn client_address_header_name(&self) -> Result<Option<HeaderName>> {
+        if let Some(all) = self.trusted_proxies.iter().find(|net| net.prefix() == 0) {
+            eyre::bail!(
+                "[server] trusted_proxies must not hold {all}: a /0 trusts every peer's \
+                 forwarded address, so any client could choose its own"
+            );
+        }
+        if let Some(mapped) = self.trusted_proxies.iter().find(|net| match net {
+            IpNetwork::V6(v6) => v6.prefix() >= 96 && v6.ip().to_ipv4_mapped().is_some(),
+            IpNetwork::V4(_) => false,
+        }) {
+            eyre::bail!(
+                "[server] trusted_proxies entry {mapped} is an IPv4 network written as IPv6; \
+                 write it as IPv4, the way the edge sees its peers"
+            );
+        }
+        self.client_address_header
+            .as_deref()
+            .map(|name| {
+                HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
+                    eyre::eyre!(
+                        "[server] client_address_header {name:?} is not an HTTP header name"
+                    )
+                })
+            })
+            .transpose()
+    }
 }
 
 /// The edge's own Postgres — customer sessions live here.
@@ -641,6 +688,10 @@ impl EdgeConfig {
         config
             .memory_backend()
             .wrap_err_with(|| format!("parsing edge config {}", path.display()))?;
+        config
+            .server
+            .client_address_header_name()
+            .wrap_err_with(|| format!("parsing edge config {}", path.display()))?;
         Ok(config)
     }
 
@@ -728,6 +779,8 @@ mod tests {
         assert_eq!(config.server.user_max_concurrent_turns, 2);
         assert_eq!(config.server.user_turns_per_day, 200);
         assert_eq!(config.server.turns_per_day_alarm, 0);
+        assert!(config.server.trusted_proxies.is_empty());
+        assert_eq!(config.server.client_address_header_name().unwrap(), None);
         assert_eq!(config.postgres.connect_budget_secs, 300);
         let MemoryBackend::Weaviate(weaviate) = config.memory_backend().unwrap() else {
             panic!("a [weaviate] section names Weaviate");
@@ -777,6 +830,53 @@ mod tests {
         ))
         .unwrap_err();
         assert!(format!("{err:#}").contains("api_key"), "{err:#}");
+    }
+
+    #[test]
+    fn a_client_address_header_must_be_a_header_name() {
+        let with = |header: &str| {
+            config_from(&format!(
+                "[server]\nbind = \"0.0.0.0:8080\"\ntrusted_proxies = [\"172.31.0.0/16\"]\nclient_address_header = {header:?}\n[postgres]\nurl = \"postgres://edge/edge\"\n[weaviate]\nurl = \"http://weaviate:8080\"\ncollection = \"EdgeMemory\"\n[llm]\napi_key = \"sk-test\""
+            ))
+        };
+        let config = with("CF-Connecting-IP").unwrap();
+        assert_eq!(
+            config.server.client_address_header_name().unwrap(),
+            Some(HeaderName::from_static("cf-connecting-ip"))
+        );
+        for refused in ["", "  ", "CF Connecting IP", "x-real-ip:"] {
+            let err = with(refused).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("[server] client_address_header"),
+                "{refused:?} must be refused: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_trusts_everyone_or_no_one_or_is_garbled_stops_the_boot() {
+        let with = |proxies: &str| {
+            config_from(&format!(
+                "[server]\nbind = \"0.0.0.0:8080\"\ntrusted_proxies = {proxies}\n[postgres]\nurl = \"postgres://edge/edge\"\n[weaviate]\nurl = \"http://weaviate:8080\"\ncollection = \"EdgeMemory\"\n[llm]\napi_key = \"sk-test\""
+            ))
+        };
+        let config = with(r#"["172.31.0.0/16", "10.0.0.7", "2001:db8::/32"]"#).unwrap();
+        assert_eq!(
+            config.server.trusted_proxies,
+            ["172.31.0.0/16", "10.0.0.7/32", "2001:db8::/32"]
+                .map(|net| net.parse::<IpNetwork>().unwrap())
+        );
+        for (refused, says) in [
+            (r#"["0.0.0.0/0"]"#, "must not hold 0.0.0.0/0"),
+            (r#"["172.31.0.0/16", "::/0"]"#, "must not hold ::/0"),
+            (r#"["::ffff:10.0.0.0/104"]"#, "written as IPv6"),
+            (r#"["::ffff:0.0.0.0/96"]"#, "written as IPv6"),
+            (r#"["not-a-cidr"]"#, "trusted_proxies"),
+            (r#"["10.0.0.0/33"]"#, "trusted_proxies"),
+        ] {
+            let err = format!("{:#}", with(refused).unwrap_err());
+            assert!(err.contains(says), "{refused} must be refused: {err}");
+        }
     }
 
     /// The edge and the hub once shared Weaviate's `WorkforceMemory` by
