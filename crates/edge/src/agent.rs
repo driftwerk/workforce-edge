@@ -1323,8 +1323,9 @@ impl EmbedSettings {
         })
     }
 
-    /// Who may sign in, checked at every build and admin save. An issuer
-    /// anyone can get an account with must be bounded: by an audience pin,
+    /// Who may sign in, checked on every admin save and before a stored
+    /// agent is served. An issuer anyone can get an account with must be
+    /// bounded: by an audience pin,
     /// since such an issuer signs tokens for every app built on it, and by
     /// an email allowlist, since otherwise each new account is a new
     /// customer with fresh per-user caps.
@@ -1389,11 +1390,27 @@ const PUBLIC_ISSUERS: &[PublicIssuer] = &[
         host: "api.login.yahoo.com",
         path: "",
     },
+    PublicIssuer {
+        provider: "Facebook",
+        host: "www.facebook.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "LinkedIn",
+        host: "www.linkedin.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "GitHub Actions",
+        host: "token.actions.githubusercontent.com",
+        path: "",
+    },
 ];
 
 /// The provider behind `issuer` when it is one anyone can sign up with.
-/// Matched on the parsed host and path, so a scheme-less spelling, a
-/// trailing slash or a change of case is the same issuer.
+/// Matched on the parsed host and path, so a scheme-less spelling, a port,
+/// userinfo, a trailing slash or dot, a change of case or a Unicode
+/// spelling of the host is the same issuer.
 pub fn public_issuer(issuer: &str) -> Option<&'static str> {
     let issuer = issuer.trim();
     let url = url::Url::parse(issuer)
@@ -1704,6 +1721,17 @@ requires = "admin""#,
             "https://accounts.google.com/",
             "accounts.google.com",
             " HTTPS://Accounts.Google.com ",
+            "http://accounts.google.com",
+            "https://accounts.google.com:443",
+            "https://accounts.google.com:8443/",
+            "accounts.google.com:443",
+            "https://accounts.google.com.",
+            "https://accounts.google.com..",
+            "https://accounts.google.com%2e",
+            "https://someone@accounts.google.com",
+            "https:/accounts.google.com",
+            "https://\u{ff41}ccounts.google.com",
+            "https://ACCOUNTS.GOOGLE.COM/?x=1#y",
         ] {
             assert_eq!(public_issuer(issuer), Some("Google"), "{issuer:?}");
         }
@@ -1715,12 +1743,25 @@ requires = "admin""#,
             ),
             Some("Microsoft personal accounts")
         );
+        assert_eq!(
+            public_issuer(
+                "https://login.microsoftonline.com/9188040D-6C67-4C5B-B112-36A304B66DAD/v2.0"
+            ),
+            Some("Microsoft personal accounts")
+        );
+        assert_eq!(
+            public_issuer("https://token.actions.githubusercontent.com"),
+            Some("GitHub Actions")
+        );
         for issuer in [
             "https://kc.example.test/realms/acme",
             "https://login.microsoftonline.com/0b8f2c1e-1111-2222-3333-444455556666/v2.0",
             "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dadx/v2.0",
             "https://accounts.google.com.example.test",
             "https://gitlab.example.test",
+            "https://accounts.google.com@kc.example.test/realms/acme",
+            "https://kc.example.test/accounts.google.com",
+            "https://xn--ccounts-google-com.example.test",
             "",
         ] {
             assert_eq!(public_issuer(issuer), None, "{issuer:?}");

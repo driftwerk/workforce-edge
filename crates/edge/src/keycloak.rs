@@ -86,9 +86,10 @@ fn jwks_uri_from(
 pub struct KeycloakClaims {
     pub sub: String,
     pub email: Option<String>,
-    /// The IdP's assertion that it verified `email`. `Some(false)` means the
-    /// address is explicitly unverified — an email allowlist must reject it,
-    /// or anyone could register an account claiming an allowlisted address.
+    /// The IdP's assertion that it verified `email`: `true` or `"true"` (as
+    /// Apple sends it). `Some(false)` means the claim says anything else —
+    /// an email allowlist must reject it, or anyone could register an
+    /// account claiming an allowlisted address.
     pub email_verified: Option<bool>,
     /// The `nonce` claim, echoed from the auth request. The Authorization Code
     /// flow binds the returned id_token to its own login attempt by matching
@@ -446,7 +447,9 @@ fn verify_keycloak_token(
         .get("email")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let email_verified = claims.get("email_verified").and_then(|v| v.as_bool());
+    let email_verified = claims
+        .get("email_verified")
+        .map(|v| v.as_bool().unwrap_or_else(|| v.as_str() == Some("true")));
     let nonce = claims
         .get("nonce")
         .and_then(|v| v.as_str())
@@ -569,6 +572,21 @@ BN8Z7ilJ9x6e7aTOtFWGhRXtuJDhfroLRx0kpEq4WIS/EATF0/8AYlxsNkrcGSBG
         );
         let c = verify_keycloak_token(&t, &pub_key(), ISSUER, Some(AUDIENCE)).unwrap();
         assert_eq!(c.email_verified, Some(false));
+
+        for (claim, verified) in [
+            (serde_json::json!("true"), true),
+            (serde_json::json!("false"), false),
+            (serde_json::json!("yes"), false),
+            (serde_json::json!(1), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let t = sign(
+                Algorithm::RS256,
+                claims(serde_json::json!({ "email_verified": claim })),
+            );
+            let c = verify_keycloak_token(&t, &pub_key(), ISSUER, Some(AUDIENCE)).unwrap();
+            assert_eq!(c.email_verified, Some(verified), "{claim}");
+        }
     }
 
     #[test]
