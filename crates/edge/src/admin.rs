@@ -53,8 +53,8 @@ pub struct AdminConfig {
     /// The install's public base URL (e.g. `https://workforce-edge.harbor.example`).
     /// Needed only for the OIDC redirect flow, to build the exact `redirect_uri`
     /// the IdP must have registered. When unset it is derived from the request's
-    /// forwarded host — fine for a single-host install behind a proxy that sets
-    /// `X-Forwarded-Proto`/`Host`.
+    /// `Host` and, from a trusted proxy, its `X-Forwarded-Proto` — fine for a
+    /// single-host install behind a proxy that passes `Host` through.
     #[serde(default)]
     pub public_url: Option<String>,
     /// Session lifetime in hours.

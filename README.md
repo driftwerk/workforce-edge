@@ -78,6 +78,12 @@ from a trusted peer:
   proxies around the service that sets it.
 - A forwarded loopback or unspecified address is never believed, and IPv6
   clients are limited per /64.
+- A `/0`, or an IPv4 network written as IPv6, stops the boot. Trust only
+  addresses no one else can send from: Cloudflare's ranges are shared by all
+  its customers, so behind Cloudflare trust the load balancer and use
+  `CF-Connecting-IP`.
+- The tenant is chosen by `Host` alone; `X-Forwarded-Host` is ignored, so the
+  proxy must pass `Host` through.
 
 ## Metrics
 

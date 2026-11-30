@@ -52,7 +52,7 @@ use workforce_common::postgres::PostgresPool;
 use crate::admin::{AdminAuth, AdminConfig, AdminOidc};
 use crate::boot::SessionRoot;
 use crate::config_store::{EdgeAuditStore, EdgeOperatorStore, Operator};
-use crate::ingress::{digests_match, token_digest, RateLimiter, TokenDigest};
+use crate::ingress::{digests_match, request_host, token_digest, RateLimiter, TokenDigest};
 use crate::outbound::OutboundPolicy;
 use crate::server::EdgeState;
 use crate::settings::LlmStatus;
@@ -511,13 +511,8 @@ pub fn platform_asset(path: &str) -> Option<(String, std::borrow::Cow<'static, [
 /// the bundle is not in the binary. Hashed assets are immutable, the shell
 /// is not; the page may run its own bundle and nothing else, and is never
 /// framed.
-async fn platform_spa(
-    state: &EdgeState,
-    headers: &HeaderMap,
-    peer: SocketAddr,
-    path: &str,
-) -> Response {
-    if platform_for(state, headers, Some(peer)).is_none() {
+async fn platform_spa(state: &EdgeState, headers: &HeaderMap, path: &str) -> Response {
+    if platform_for(state, headers).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let rel = path.trim_start_matches('/');
@@ -551,21 +546,16 @@ async fn platform_spa(
     }
 }
 
-async fn platform_root(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<EdgeState>>,
-    headers: HeaderMap,
-) -> Response {
-    platform_spa(&state, &headers, peer, "").await
+async fn platform_root(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> Response {
+    platform_spa(&state, &headers, "").await
 }
 
 async fn platform_path(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
     Path(path): Path<String>,
 ) -> Response {
-    platform_spa(&state, &headers, peer, &path).await
+    platform_spa(&state, &headers, &path).await
 }
 
 /// What a request's `Authorization: Bearer` header amounts to.
@@ -652,15 +642,9 @@ fn is_unique_violation(error: &eyre::Report) -> bool {
 
 /// The platform surface the request reaches, or 404: the platform is
 /// configured and the request names its host.
-fn platform_for(
-    state: &EdgeState,
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-) -> Option<Arc<PlatformState>> {
+fn platform_for(state: &EdgeState, headers: &HeaderMap) -> Option<Arc<PlatformState>> {
     let platform = state.platform()?;
-    let host = state
-        .trusted_proxies()
-        .request_host(headers, peer.map(|p| p.ip()))?;
+    let host = request_host(headers)?;
     platform.is_host(&host).then(|| Arc::clone(platform))
 }
 
@@ -687,11 +671,7 @@ async fn platform_guard(
     next: axum::middleware::Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0);
-    let Some(platform) = platform_for(&state, &parts.headers, peer) else {
+    let Some(platform) = platform_for(&state, &parts.headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let principal = match platform.bearer(&parts.headers) {
@@ -767,7 +747,7 @@ async fn login_start(
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(platform) = platform_for(&state, &headers, Some(peer)) else {
+    let Some(platform) = platform_for(&state, &headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let ip = state.trusted_proxies().limit_key(&headers, Some(peer.ip()));
@@ -828,7 +808,7 @@ async fn login_callback(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(platform) = platform_for(&state, &headers, Some(peer)) else {
+    let Some(platform) = platform_for(&state, &headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let auth = platform.auth();
@@ -915,12 +895,8 @@ async fn login_callback(
 }
 
 /// `POST /platform/api/logout` — clear the platform session cookie.
-async fn logout(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<EdgeState>>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(platform) = platform_for(&state, &headers, Some(peer)) else {
+async fn logout(State(state): State<Arc<EdgeState>>, headers: HeaderMap) -> Response {
+    let Some(platform) = platform_for(&state, &headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     (
@@ -1114,13 +1090,12 @@ const MIN_TENANT_ID_LEN: usize = 3;
 /// the response says so. An id that is not a slug is 400; one the platform
 /// keeps for itself (reserved, or under [`MIN_TENANT_ID_LEN`]) is 422.
 async fn create_tenant(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
     operator: axum::Extension<PlatformPrincipal>,
     Json(body): Json<CreateTenant>,
 ) -> ApiResult {
-    let platform = platform_for(&state, &headers, Some(peer)).ok_or_else(ApiError::not_found)?;
+    let platform = platform_for(&state, &headers).ok_or_else(ApiError::not_found)?;
     let id = TenantId::parse(&body.id)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     if id.as_str().len() < MIN_TENANT_ID_LEN {
@@ -1517,14 +1492,13 @@ struct AddHostname {
 /// `POST /platform/api/tenants/{id}/hostnames` `{hostname}` — registered
 /// and reaching the tenant at once, no reload.
 async fn add_hostname(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<Arc<EdgeState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     operator: axum::Extension<PlatformPrincipal>,
     Json(body): Json<AddHostname>,
 ) -> ApiResult {
-    let platform = platform_for(&state, &headers, Some(peer)).ok_or_else(ApiError::not_found)?;
+    let platform = platform_for(&state, &headers).ok_or_else(ApiError::not_found)?;
     let id = tenant_id(&id)?;
     registry_row(&state, &id).await?;
     let host = hostname(&body.hostname, &platform)?;
@@ -1973,10 +1947,7 @@ async fn tls_ask(
     Query(params): Query<HashMap<String, String>>,
 ) -> StatusCode {
     let platform = state.platform();
-    if let Some(host) = state
-        .trusted_proxies()
-        .request_host(&headers, Some(peer.ip()))
-    {
+    if let Some(host) = request_host(&headers) {
         let public_site = platform.is_some_and(|p| p.is_host(&host))
             || !matches!(state.resolve(&host), Resolved::Unknown);
         if public_site {

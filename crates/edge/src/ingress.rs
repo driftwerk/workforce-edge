@@ -114,11 +114,12 @@ pub struct TrustedProxies {
 }
 
 impl TrustedProxies {
-    /// The forwarding settings of the `[server]` table.
+    /// The forwarding settings of the `[server]` table, refused as
+    /// [`ServerConfig::client_address_header_name`] refuses them.
     pub fn from_server(server: &ServerConfig) -> Result<Self> {
         Ok(Self {
-            networks: parse_trusted_proxies(&server.trusted_proxies),
             client_address_header: server.client_address_header_name()?,
+            networks: server.trusted_proxies.clone(),
         })
     }
 
@@ -178,34 +179,40 @@ impl TrustedProxies {
         }
     }
 
-    /// The hostname a request was addressed to, as the tenant registry keys
-    /// it: lowercase, without a port. `X-Forwarded-Host` is honoured only when
-    /// the socket peer is a trusted proxy — the same rule as the client
-    /// address, so a direct client cannot pick its tenant by header. `None`
-    /// when the request names no host at all.
-    pub fn request_host(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<String> {
-        let forwarded = peer
-            .filter(|peer| self.contains(*peer))
-            .and_then(|_| headers.get("x-forwarded-host"))
+    /// The scheme a trusted peer says the client used, from
+    /// `X-Forwarded-Proto`; `None` from any other peer.
+    pub fn forwarded_proto<'h>(
+        &self,
+        headers: &'h HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Option<&'h str> {
+        peer.filter(|peer| self.contains(*peer))
+            .and_then(|_| headers.get("x-forwarded-proto"))
             .and_then(|v| v.to_str().ok())
-            // A proxy chain appends; the first entry is the host the client asked for.
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.split(',').next_back())
             .map(str::trim)
-            .filter(|h| !h.is_empty());
-        let raw = forwarded.or_else(|| {
-            headers
-                .get(axum::http::header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-        })?;
-        let without_port = match raw.strip_prefix('[') {
-            // An IPv6 literal keeps its brackets; only a port after them goes.
-            Some(_) => raw.find(']').map_or(raw, |end| &raw[..=end]),
-            None => raw.rsplit_once(':').map_or(raw, |(host, _port)| host),
-        };
-        Some(without_port.to_ascii_lowercase())
+            .filter(|proto| matches!(*proto, "http" | "https"))
     }
+}
+
+/// The hostname a request was addressed to, as the tenant registry keys it:
+/// lowercase, without a port. Only `Host` names it: every proxy in front of
+/// the edge passes `Host` through, while `X-Forwarded-Host` is whatever the
+/// client sent wherever a proxy does not overwrite it, so honouring it would
+/// let a client pick its tenant past the front door's host rules. `None` when
+/// the request names no host at all.
+pub fn request_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    let without_port = match raw.strip_prefix('[') {
+        // An IPv6 literal keeps its brackets; only a port after them goes.
+        Some(_) => raw.find(']').map_or(raw, |end| &raw[..=end]),
+        None => raw.rsplit_once(':').map_or(raw, |(host, _port)| host),
+    };
+    Some(without_port.to_ascii_lowercase())
 }
 
 fn single_address(headers: &HeaderMap, name: &HeaderName) -> Option<IpAddr> {
@@ -254,35 +261,6 @@ pub(crate) fn digests_match(a: &TokenDigest, b: &TokenDigest) -> bool {
 
 pub use workforce_memory::edge_owner::{external_owner, is_customer_owner};
 
-/// Parse the configured trusted-proxy CIDRs, skipping (with a warning) any that
-/// don't parse so one typo can't silently disable proxy handling.
-fn parse_trusted_proxies(values: &[String]) -> Vec<IpNetwork> {
-    values
-        .iter()
-        .filter_map(|raw| match raw.parse::<IpNetwork>() {
-            Ok(net) if net.prefix() == 0 => {
-                tracing::warn!(
-                    value = %raw,
-                    "refusing a /0 trusted_proxy — it would trust every peer's X-Forwarded-For and defeat the rate limiter"
-                );
-                None
-            }
-            Ok(IpNetwork::V6(net)) if net.prefix() >= 96 && net.ip().to_ipv4_mapped().is_some() => {
-                tracing::warn!(
-                    value = %raw,
-                    "ignoring a trusted_proxy written as an IPv4-mapped IPv6 network — peers are compared as IPv4, so write it as IPv4"
-                );
-                None
-            }
-            Ok(net) => Some(net),
-            Err(e) => {
-                tracing::warn!(value = %raw, error = %e, "ignoring invalid trusted_proxy CIDR");
-                None
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,12 +272,7 @@ mod tests {
 
     fn proxies(networks: &[&str], header: Option<&str>) -> TrustedProxies {
         TrustedProxies {
-            networks: parse_trusted_proxies(
-                &networks
-                    .iter()
-                    .map(|net| net.to_string())
-                    .collect::<Vec<_>>(),
-            ),
+            networks: networks.iter().map(|net| net.parse().unwrap()).collect(),
             client_address_header: header
                 .map(|name| HeaderName::from_bytes(name.as_bytes()).unwrap()),
         }
@@ -570,47 +543,37 @@ mod tests {
         let proxies = proxies(&["10.0.0.0/8"], None);
         let pairs = [
             ("x-forwarded-for", "203.0.113.7"),
-            ("x-forwarded-host", "acme.example.com"),
+            ("x-forwarded-proto", "http"),
         ];
         let peer = Some(ip("::ffff:10.0.0.5"));
         assert_eq!(proxies.limit_key(&headers(&pairs), peer), ip("203.0.113.7"));
         assert_eq!(
-            proxies.request_host(&headers(&pairs), peer).as_deref(),
-            Some("acme.example.com")
+            proxies.forwarded_proto(&headers(&pairs), peer),
+            Some("http")
         );
     }
 
     #[test]
-    fn a_slash_0_or_mapped_or_garbled_trusted_proxy_is_skipped() {
-        let proxies = proxies(
-            &[
-                "0.0.0.0/0",
-                "::/0",
-                "::ffff:10.0.0.0/104",
-                "::ffff:0.0.0.0/96",
-                "not-a-cidr",
-                "172.31.0.0/16",
-                "10.0.0.7",
-            ],
-            None,
-        );
+    fn the_forwarded_scheme_is_believed_only_from_a_trusted_peer() {
+        let proxies = proxies(&["10.0.0.0/8"], None);
+        let proto = |value: &str, peer: &str| {
+            proxies
+                .forwarded_proto(&headers(&[("x-forwarded-proto", value)]), Some(ip(peer)))
+                .map(str::to_string)
+        };
+        assert_eq!(proto("https", "10.0.0.5").as_deref(), Some("https"));
+        assert_eq!(proto("http, https", "10.0.0.5").as_deref(), Some("https"));
+        assert_eq!(proto("http", "203.0.113.9"), None);
+        assert_eq!(proto("javascript", "10.0.0.5"), None);
         assert_eq!(
-            proxies.networks,
-            vec![
-                "172.31.0.0/16".parse::<IpNetwork>().unwrap(),
-                "10.0.0.7".parse().unwrap()
-            ]
+            proxies.forwarded_proto(&HeaderMap::new(), Some(ip("10.0.0.5"))),
+            None
         );
     }
 
     #[test]
     fn request_host_is_lowercase_without_a_port() {
-        let proxies = proxies(&["10.0.0.0/8"], None);
-        let host = |value: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", value.parse().unwrap());
-            proxies.request_host(&headers, Some(ip("203.0.113.9")))
-        };
+        let host = |value: &str| request_host(&headers(&[("host", value)]));
         assert_eq!(
             host("Acme.Marrilo.com:443").as_deref(),
             Some("acme.marrilo.com")
@@ -622,34 +585,22 @@ mod tests {
         assert_eq!(host("[::1]:8080").as_deref(), Some("[::1]"));
         assert_eq!(host("   ").as_deref(), None);
         assert_eq!(
-            proxies.request_host(&HeaderMap::new(), Some(ip("203.0.113.9"))),
+            request_host(&HeaderMap::new()),
             None,
             "no host header, no host"
         );
     }
 
     #[test]
-    fn forwarded_host_is_honoured_only_from_a_trusted_proxy() {
-        let proxies = proxies(&["10.0.0.0/8"], None);
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "edge.internal:8080".parse().unwrap());
-        headers.insert(
-            "x-forwarded-host",
-            "Acme.Marrilo.com, edge.internal".parse().unwrap(),
-        );
+    fn a_forwarded_host_never_picks_the_tenant() {
+        let pairs = [
+            ("host", "edge.internal:8080"),
+            ("x-forwarded-host", "Acme.Marrilo.com"),
+        ];
         assert_eq!(
-            proxies
-                .request_host(&headers, Some(ip("10.0.0.5")))
-                .as_deref(),
-            Some("acme.marrilo.com"),
-            "behind the proxy, the client's host is the first forwarded entry"
-        );
-        assert_eq!(
-            proxies
-                .request_host(&headers, Some(ip("203.0.113.9")))
-                .as_deref(),
+            request_host(&headers(&pairs)).as_deref(),
             Some("edge.internal"),
-            "a direct client cannot pick its tenant by header"
+            "an ALB passes a client's X-Forwarded-Host through untouched"
         );
     }
 }

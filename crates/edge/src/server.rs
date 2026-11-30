@@ -37,7 +37,7 @@ use crate::git_config::{self, Expansion};
 use crate::host::{AgentHost, CustomerEvent, TurnGate, TurnRequest};
 use workforce_common::session::MessageRole;
 
-use crate::ingress::{bearer_token, external_owner, RateLimiter, TrustedProxies};
+use crate::ingress::{bearer_token, external_owner, request_host, RateLimiter, TrustedProxies};
 use crate::mcp::TokenCell;
 use crate::outbound::OutboundPolicy;
 use crate::runtime::{Retirement, TenantRuntime};
@@ -2459,12 +2459,17 @@ async fn admin_login_oidc(
 const OIDC_FLOW_COOKIE: &str = "wf_admin_oidc_flow";
 
 /// The `redirect_uri` the IdP will call back — from configured `public_url`, else
-/// derived from the forwarded host. Must EXACTLY match what the IdP registered.
-fn oidc_redirect_uri(auth: &crate::admin::AdminAuth, headers: &HeaderMap) -> String {
+/// derived from the request's `Host` and the scheme a trusted proxy names.
+/// Must EXACTLY match what the IdP registered.
+fn oidc_redirect_uri(
+    auth: &crate::admin::AdminAuth,
+    trusted: &TrustedProxies,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> String {
     let base = auth.public_url().map(str::to_string).unwrap_or_else(|| {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
+        let proto = trusted
+            .forwarded_proto(headers, Some(peer.ip()))
             .unwrap_or("https");
         let host = headers
             .get(header::HOST)
@@ -2550,7 +2555,7 @@ async fn admin_login_oidc_start(
     let pkce = crate::oidc::pkce();
     let st = crate::oidc::random_token();
     let nonce = crate::oidc::random_token();
-    let redirect_uri = oidc_redirect_uri(auth, &headers);
+    let redirect_uri = oidc_redirect_uri(auth, state.trusted_proxies(), &headers, peer);
     let flow = crate::oidc::FlowState {
         state: st.clone(),
         verifier: pkce.verifier,
@@ -2626,7 +2631,7 @@ async fn admin_login_oidc_callback(
     let (Some(issuer), Some(client_id)) = (auth.oidc_issuer(), auth.oidc_client_id()) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let redirect_uri = oidc_redirect_uri(auth, &headers);
+    let redirect_uri = oidc_redirect_uri(auth, state.trusted_proxies(), &headers, peer);
     let endpoints = match crate::keycloak::discover_endpoints_with(issuer, tenant.outbound()).await
     {
         Ok(e) => e,
@@ -2732,11 +2737,7 @@ async fn admin_guard(
             // is host-only, but every tenant's host is same-site with the
             // others' and the platform's, so a page on one could POST to
             // another with the cookie attached. See `csrf_allows`.
-            let peer = parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip());
-            let host = state.trusted_proxies().request_host(&parts.headers, peer);
+            let host = request_host(&parts.headers);
             let own_origin = |origin: &str| {
                 host.as_deref()
                     .is_some_and(|host| crate::admin::origin_is_host(origin, host))
@@ -6008,11 +6009,7 @@ pub fn router(state: Arc<EdgeState>) -> Router {
                 // The tenant comes from the host, as it does for the handler
                 // behind the preflight; a host that names no tenant admits
                 // no origin.
-                let peer = parts
-                    .extensions
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|c| c.0.ip());
-                let host = cors_state.trusted_proxies().request_host(&parts.headers, peer);
+                let host = request_host(&parts.headers);
                 let Resolved::Tenant(tenant) =
                     cors_state.resolve(host.as_deref().unwrap_or_default())
                 else {

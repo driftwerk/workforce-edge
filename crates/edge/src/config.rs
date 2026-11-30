@@ -9,6 +9,7 @@ use std::path::Path;
 
 use axum::http::HeaderName;
 use eyre::{Result, WrapErr};
+use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use workforce_agent::llm::provider::ProviderKind;
 
@@ -377,10 +378,10 @@ pub struct ServerConfig {
     /// is, so per-IP rate limiting keys on the real client address rather than
     /// the proxy's. Every `X-Forwarded-For` line is read right to left and the
     /// first hop outside this list is the client; a hop that is not an address
-    /// stops the walk at the nearest one already vouched for. A `/0` is
-    /// refused.
+    /// stops the walk at the nearest one already vouched for. A `/0`, or an
+    /// IPv4 network written as IPv6, is refused.
     #[serde(default)]
-    pub trusted_proxies: Vec<String>,
+    pub trusted_proxies: Vec<IpNetwork>,
     /// A header a trusted proxy sets to the client's address on its own
     /// (e.g. `CF-Connecting-IP`), read before `X-Forwarded-For` and only when
     /// the socket peer is in `trusted_proxies` and the header holds exactly
@@ -453,8 +454,26 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// `client_address_header` as a header name, when one is set.
+    /// `client_address_header` as a header name, when one is set, once the
+    /// forwarding settings are known to be safe: a `/0` would let any client
+    /// choose its own address, and an IPv4 network written as IPv6 could
+    /// never match a peer.
     pub fn client_address_header_name(&self) -> Result<Option<HeaderName>> {
+        if let Some(all) = self.trusted_proxies.iter().find(|net| net.prefix() == 0) {
+            eyre::bail!(
+                "[server] trusted_proxies must not hold {all}: a /0 trusts every peer's \
+                 forwarded address, so any client could choose its own"
+            );
+        }
+        if let Some(mapped) = self.trusted_proxies.iter().find(|net| match net {
+            IpNetwork::V6(v6) => v6.prefix() >= 96 && v6.ip().to_ipv4_mapped().is_some(),
+            IpNetwork::V4(_) => false,
+        }) {
+            eyre::bail!(
+                "[server] trusted_proxies entry {mapped} is an IPv4 network written as IPv6; \
+                 write it as IPv4, the way the edge sees its peers"
+            );
+        }
         self.client_address_header
             .as_deref()
             .map(|name| {
@@ -831,6 +850,32 @@ mod tests {
                 format!("{err:#}").contains("[server] client_address_header"),
                 "{refused:?} must be refused: {err:#}"
             );
+        }
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_trusts_everyone_or_no_one_or_is_garbled_stops_the_boot() {
+        let with = |proxies: &str| {
+            config_from(&format!(
+                "[server]\nbind = \"0.0.0.0:8080\"\ntrusted_proxies = {proxies}\n[postgres]\nurl = \"postgres://edge/edge\"\n[weaviate]\nurl = \"http://weaviate:8080\"\ncollection = \"EdgeMemory\"\n[llm]\napi_key = \"sk-test\""
+            ))
+        };
+        let config = with(r#"["172.31.0.0/16", "10.0.0.7", "2001:db8::/32"]"#).unwrap();
+        assert_eq!(
+            config.server.trusted_proxies,
+            ["172.31.0.0/16", "10.0.0.7/32", "2001:db8::/32"]
+                .map(|net| net.parse::<IpNetwork>().unwrap())
+        );
+        for (refused, says) in [
+            (r#"["0.0.0.0/0"]"#, "must not hold 0.0.0.0/0"),
+            (r#"["172.31.0.0/16", "::/0"]"#, "must not hold ::/0"),
+            (r#"["::ffff:10.0.0.0/104"]"#, "written as IPv6"),
+            (r#"["::ffff:0.0.0.0/96"]"#, "written as IPv6"),
+            (r#"["not-a-cidr"]"#, "trusted_proxies"),
+            (r#"["10.0.0.0/33"]"#, "trusted_proxies"),
+        ] {
+            let err = format!("{:#}", with(refused).unwrap_err());
+            assert!(err.contains(says), "{refused} must be refused: {err}");
         }
     }
 

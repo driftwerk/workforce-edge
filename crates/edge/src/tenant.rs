@@ -46,6 +46,7 @@ use crate::config::{
     default_user_max_concurrent_turns, default_user_turns_per_day, AuditConfig, DemoConfig,
     EdgeConfig, GitConfig, GraderConfig, LlmConfig, TokenExchangeConfig,
 };
+use crate::ingress::request_host;
 use crate::outbound::OutboundPolicy;
 use crate::runtime::TenantRuntime;
 use crate::server::EdgeState;
@@ -1479,7 +1480,7 @@ impl FromRequestParts<Arc<EdgeState>> for ServedTenant {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
-        let host = state.trusted_proxies().request_host(&parts.headers, peer);
+        let host = request_host(&parts.headers);
         let rejection = match state.resolve(host.as_deref().unwrap_or_default()) {
             Resolved::Tenant(runtime) => return Ok(Self(runtime)),
             Resolved::Unknown => TenantRejection::Unknown,
