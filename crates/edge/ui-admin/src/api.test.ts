@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { analyticsQs, describeErasure, erasureComplete, forgetCustomer, type Erasure } from "./api";
+import { analyticsQs, describeErasure, erasureComplete, forgetCustomer, servedAgents, type Agent, type Erasure } from "./api";
+
+describe("servedAgents", () => {
+  it("leaves out an agent that is not served", () => {
+    const agent = (id: string, problem: string | null) => ({ id, problem }) as Agent;
+    expect(servedAgents([agent("support", null), agent("open", "allowed_emails must name at least one address")]).map((a) => a.id)).toEqual([
+      "support",
+    ]);
+  });
+});
 
 describe("analyticsQs", () => {
   it("is empty when nothing is set", () => {

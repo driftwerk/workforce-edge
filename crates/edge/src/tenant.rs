@@ -1151,6 +1151,7 @@ pub struct TenantSettings {
     pub grader: Option<GraderConfig>,
     pub audit: Option<AuditConfig>,
     pub git_config: Option<GitConfig>,
+    /// The demo page as this tenant serves it; see [`Self::for_tenant`].
     pub demo: DemoConfig,
     /// The tenant's share of the process. `max_concurrent_turns` is already
     /// capped by the plan's, when the plan sets one.
@@ -1201,9 +1202,11 @@ impl TenantSettings {
     /// the file's whole, one it leaves null stays the file's. Secrets come
     /// from the row's sealed columns when set, else from the file, so a
     /// self-hosted install whose row has no key still runs on the file's.
-    /// What is never in a row — the git config, the demo page, the seed
-    /// agents, the provider allowlist, the break-glass and session secrets —
-    /// is the file's alone.
+    /// What is never in a row — the git config, the demo page's client id,
+    /// the seed agents, the provider allowlist, the break-glass and session
+    /// secrets — is the file's alone. The file's `[demo]` is an offer: the
+    /// `default` tenant, whose file it is, takes it as written, and any other
+    /// tenant only once its row opts in, so a new tenant starts without it.
     pub fn for_tenant(tenant: &Tenant, cfg: &EdgeConfig, stored: Option<&StoredSettings>) -> Self {
         let mut settings = Self::from_sections(
             tenant.id.clone(),
@@ -1214,6 +1217,7 @@ impl TenantSettings {
         if let Some(stored) = stored {
             settings.apply_stored(stored, cfg);
         }
+        settings.demo.enabled &= tenant.id.is_default() || stored.is_some_and(|row| row.demo);
         // The plan is a ceiling over whatever the file or the row asked for,
         // never a raise: a tenant on a small plan stays under it however its
         // own settings read.
@@ -1826,6 +1830,69 @@ mod tests {
                 .as_deref(),
             Some("oidc-secret-xyz")
         );
+    }
+
+    /// The file's `[demo]` is an offer: `default` takes it as written, any
+    /// other tenant starts without it (which is what the platform seeds its
+    /// row with) and serves it once its row opts in, never when the file
+    /// withdraws it.
+    #[test]
+    fn the_demo_page_is_the_default_tenants_by_the_file_and_any_others_by_opting_in() {
+        use crate::settings::StoredSettings;
+
+        let offered = |enabled: bool| {
+            let mut cfg = crate::settings::tests::full_config();
+            cfg.demo = DemoConfig {
+                enabled,
+                google_client_id: Some("demo-client".into()),
+            };
+            cfg
+        };
+        let now = Utc::now();
+        let row = |id: &str| Tenant {
+            id: TenantId::parse(id).unwrap(),
+            display_name: id.into(),
+            status: TenantStatus::Active,
+            hostnames: vec![],
+            plan: Plan::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let opted = |cfg: &EdgeConfig, id: &str, demo: bool| {
+            let stored = StoredSettings {
+                demo,
+                ..StoredSettings::from_settings(&TenantSettings::for_tenant(&row(id), cfg, None))
+            };
+            TenantSettings::for_tenant(&row(id), cfg, Some(&stored))
+                .demo
+                .served_client_id()
+                .map(str::to_string)
+        };
+        let cfg = offered(true);
+
+        let default = TenantSettings::for_tenant(&row("default"), &cfg, None);
+        assert_eq!(default.demo.served_client_id(), Some("demo-client"));
+        assert_eq!(
+            opted(&cfg, "default", false).as_deref(),
+            Some("demo-client")
+        );
+
+        let acme = TenantSettings::for_tenant(&row("acme"), &cfg, None);
+        assert_eq!(
+            acme.demo.served_client_id(),
+            None,
+            "a new tenant starts without it"
+        );
+        assert!(
+            !StoredSettings::from_settings(&acme).demo,
+            "and its row is seeded off"
+        );
+        assert_eq!(opted(&cfg, "acme", false), None);
+        assert_eq!(opted(&cfg, "acme", true).as_deref(), Some("demo-client"));
+
+        let withdrawn = offered(false);
+        assert_eq!(opted(&withdrawn, "acme", true), None);
+        assert_eq!(opted(&withdrawn, "default", true), None);
     }
 
     /// The plan's rate and concurrency ceilings bind over the tenant's own

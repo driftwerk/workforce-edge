@@ -596,6 +596,7 @@ impl AgentHost {
         outbound: OutboundPolicy,
         plan: Arc<PlanUsage>,
     ) -> Result<Self> {
+        agent.embed.check_sign_in().map_err(|e| eyre::eyre!(e))?;
         // The exchanger is pinned to ONE realm issuer at install level. An agent
         // on a different issuer (e.g. a Google-OIDC demo agent on a mixed
         // install) is skipped — pass-through — so the confidential client's

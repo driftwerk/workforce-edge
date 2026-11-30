@@ -91,6 +91,15 @@ default_model = "standard"
 # enabled = true
 # bearer_token = "${EDGE_METRICS_TOKEN}"
 
+# The /demo/{agent} test page: signs a tester in with Google and opens the
+# agent's widget. Off by default; enable only on test installs, for an agent
+# whose issuer is Google with this client id as its keycloak_audience. The
+# default tenant serves it as set here; any other tenant of a multi-tenant
+# install only once it turns it on in its settings.
+# [demo]
+# enabled = true
+# google_client_id = "123-abc.apps.googleusercontent.com"
+
 # One or more customer-facing agents. Each is embeddable in the company webapp
 # whose origins it names.
 [[agents]]
@@ -118,6 +127,15 @@ allowed_tools = ["harbor.*"]
 keycloak_issuer = "https://auth.harbor.example/realms/harbor"
 # Pin the audience, or omit to verify signature + issuer + expiry only.
 # keycloak_audience = "harbor-web"
+# Customers' email addresses, matched whole and case-insensitively against a
+# verified `email` claim. Empty admits everyone the issuer signs for, which
+# only a company IdP bounds. An issuer anyone can sign up with (Google, Apple,
+# Microsoft personal accounts, GitLab.com, Yahoo, Facebook, LinkedIn, GitHub
+# Actions) needs both this list and keycloak_audience, or the agent is not
+# served and its saves are refused:
+# keycloak_issuer = "https://accounts.google.com"
+# keycloak_audience = "123-abc.apps.googleusercontent.com"
+# allowed_emails = ["tester@harbor.example"]
 
 [agents.embed.mcp]
 # The company MCP server this agent acts against, as the logged-in customer.

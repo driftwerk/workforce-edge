@@ -449,6 +449,12 @@ export interface Agent {
   allowed_emails: string[];
   keycloak_issuer: string;
   keycloak_audience: string | null;
+  /** The provider, when anyone can sign up with the issuer: the agent
+   *  needs an audience and an email allowlist. */
+  public_provider: string | null;
+  /** Why the stored agent is not served, naming the field to fix; null
+   *  while it serves. */
+  problem: string | null;
   allowed_tools: string[];
   branding: Branding;
   data_tables: boolean;
@@ -484,6 +490,9 @@ export async function listAgents(): Promise<Agent[]> {
   if (!res.ok) throw new Error(`agents failed (${res.status})`);
   return (await res.json()).agents;
 }
+
+/** The agents that serve: what has conversations and lessons to browse. */
+export const servedAgents = (agents: Agent[]): Agent[] => agents.filter((a) => !a.problem);
 
 export interface AgentCreate {
   id: string;
@@ -715,9 +724,14 @@ export interface SettingsUpdate {
   admin: AdminSettings | null;
   limits: TenantLimits;
   audit: AuditSettings | null;
+  /** The tenant's opt-in to the install's `/demo/{agent}` page. */
+  demo: boolean;
 }
 
 export interface SettingsView extends SettingsUpdate {
+  /** Whether `demo` decides anything: the install offers the page and this
+   *  is not the `default` tenant, which follows the install's file. */
+  demo_offered: boolean;
   /** How this tenant's outbound HTTP is held; shown, never edited here. */
   outbound: Outbound;
   llm_status: LlmStatus;
@@ -884,6 +898,9 @@ export type TokenVerdict =
 export interface OidcCheck {
   /** The document's issuer is the one asked for (a trailing slash aside). */
   issuer_matches: boolean;
+  /** The provider, when anyone can sign up with this issuer: an agent on it
+   *  needs an audience and an email allowlist. */
+  public_provider: string | null;
   report: IssuerReport;
   /** Null when no token was sent. */
   token: TokenVerdict | null;

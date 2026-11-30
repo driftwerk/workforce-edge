@@ -45,6 +45,8 @@ const view: SettingsView = {
     turns_per_day_alarm: 0,
   },
   audit: null,
+  demo: false,
+  demo_offered: true,
   outbound: "public",
   llm_status: okStatus,
   has_llm_key: true,
@@ -150,8 +152,8 @@ describe("settings form", () => {
     const out = toUpdate(toForm(view), view);
     expect(out.ok).toBe(true);
     if (!out.ok) return;
-    const { llm_status, has_llm_key, has_token_exchange_secret, has_admin_client_secret, stored, editable, outbound, ...sections } = view;
-    void [llm_status, has_llm_key, has_token_exchange_secret, has_admin_client_secret, stored, editable, outbound];
+    const { llm_status, has_llm_key, has_token_exchange_secret, has_admin_client_secret, stored, editable, outbound, demo_offered, ...sections } = view;
+    void [llm_status, has_llm_key, has_token_exchange_secret, has_admin_client_secret, stored, editable, outbound, demo_offered];
     expect(out.body).toEqual(sections);
     expect(out.body).not.toHaveProperty("outbound");
   });
@@ -183,6 +185,15 @@ describe("settings form", () => {
     expect(out.body.grader?.sample_rate).toBe(0.5);
     expect(out.body.limits.max_concurrent_turns).toBe(3);
     expect(out.body.audit).toEqual({ enabled: true, retention_days: 30 });
+  });
+
+  it("carries the demo opt-in both ways", () => {
+    expect(toForm(view).demo).toBe(false);
+    const out = toUpdate({ ...toForm(view), demo: true }, view);
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    expect(out.body.demo).toBe(true);
+    expect(out.body).not.toHaveProperty("demo_offered");
   });
 
   it("round-trips the per-user turn caps, with 0 turning the daily ones off", () => {

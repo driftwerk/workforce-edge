@@ -169,7 +169,9 @@ export function Setup({
       // Bind the document's spelling: the socket pins `iss` to the string
       // as configured, and a trailing slash would fail every token.
       const verified = claimed ?? issuer;
-      setForm((f) => (f ? { ...f, issuer: verified, issuer_checked: verified } : f));
+      setForm((f) =>
+        f ? { ...f, issuer: verified, issuer_checked: verified, public_provider: check.public_provider } : f,
+      );
     });
 
   const saveAgent = () =>
@@ -334,9 +336,19 @@ export function Setup({
                   onChange={(e) => set("issuer", e.target.value)}
                 />
                 <label>
-                  Audience<span className="hint">optional; your web app's client id</span>
+                  Audience
+                  <span className="hint">{form.public_provider ? "required" : "optional"}; your web app's client id</span>
                 </label>
                 <input value={form.audience} onChange={(e) => set("audience", e.target.value)} />
+                {form.public_provider && (
+                  <>
+                    <label>
+                      Allowed emails
+                      <span className="hint">one per line; anyone can sign in with {form.public_provider}</span>
+                    </label>
+                    <textarea value={form.emails} rows={3} onChange={(e) => set("emails", e.target.value)} />
+                  </>
+                )}
               </div>
               <div className="actions">
                 <button className="btn-sm" type="button" disabled={busy} onClick={() => checkIssuer()}>

@@ -210,6 +210,9 @@ pub struct StoredSettings {
     pub audit: Option<AuditConfig>,
     /// How the tenant's own URLs are reached; see [`OutboundPolicy`].
     pub outbound: OutboundPolicy,
+    /// Whether the tenant serves the install's `/demo/{agent}` page; see
+    /// [`TenantSettings::for_tenant`].
+    pub demo: bool,
 }
 
 impl StoredSettings {
@@ -224,6 +227,7 @@ impl StoredSettings {
             limits: settings.limits,
             audit: settings.audit.clone(),
             outbound: settings.outbound,
+            demo: settings.demo.enabled,
         }
     }
 
@@ -282,7 +286,7 @@ pub struct TenantSettingsStore {
 
 const COLUMNS: &str =
     "llm, llm_api_key, llm_status, grader, token_exchange, token_exchange_secret, \
-                       admin, admin_client_secret, limits, audit, outbound";
+                       admin, admin_client_secret, limits, audit, outbound, demo";
 
 impl TenantSettingsStore {
     pub fn new(pool: TenantPool, tenant: TenantId, master: Arc<MasterKey>) -> Self {
@@ -408,6 +412,7 @@ impl TenantSettingsStore {
             limits: decode_json(row.get(8), "limits")?,
             audit: decode_opt_json(row.get(9), "audit")?,
             outbound: parse_outbound(row.get(10))?,
+            demo: row.get(11),
         })
     }
 
@@ -418,13 +423,13 @@ impl TenantSettingsStore {
         let conn = self.pool.conn(&self.tenant).await?;
         conn.execute(
             "INSERT INTO tenant_settings \
-                 (tenant_id, llm, grader, token_exchange, admin, limits, audit, outbound) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 (tenant_id, llm, grader, token_exchange, admin, limits, audit, outbound, demo) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (tenant_id) DO UPDATE SET \
                  llm = EXCLUDED.llm, grader = EXCLUDED.grader, \
                  token_exchange = EXCLUDED.token_exchange, admin = EXCLUDED.admin, \
                  limits = EXCLUDED.limits, audit = EXCLUDED.audit, \
-                 outbound = EXCLUDED.outbound, updated_at = now()",
+                 outbound = EXCLUDED.outbound, demo = EXCLUDED.demo, updated_at = now()",
             &[
                 &self.tenant,
                 &encode_json(&settings.llm)?,
@@ -434,6 +439,7 @@ impl TenantSettingsStore {
                 &encode_json(&settings.limits)?,
                 &encode_opt_json(&settings.audit)?,
                 &outbound_as_str(settings.outbound),
+                &settings.demo,
             ],
         )
         .await
@@ -451,8 +457,9 @@ impl TenantSettingsStore {
             .execute(
                 "INSERT INTO tenant_settings \
                      (tenant_id, llm, llm_api_key, llm_status, grader, token_exchange, \
-                      token_exchange_secret, admin, admin_client_secret, limits, audit, outbound) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                      token_exchange_secret, admin, admin_client_secret, limits, audit, outbound, \
+                      demo) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
                  ON CONFLICT (tenant_id) DO NOTHING",
                 &[
                     &self.tenant,
@@ -480,6 +487,7 @@ impl TenantSettingsStore {
                     &encode_json(&stored.limits)?,
                     &encode_opt_json(&stored.audit)?,
                     &outbound_as_str(stored.outbound),
+                    &stored.demo,
                 ],
             )
             .await
@@ -897,6 +905,11 @@ pub(crate) mod tests {
             edited.llm.default_model = Some("cheap".into());
             edited.llm.api_key = Some("ignored-by-save".into());
             edited.outbound = OutboundPolicy::Public;
+            assert!(
+                !edited.demo,
+                "seeded from the file, which offers no demo page"
+            );
+            edited.demo = true;
             store.save(&edited).await.unwrap();
             assert!(
                 !format!("{edited:?}").contains("ignored-by-save")
@@ -919,6 +932,7 @@ pub(crate) mod tests {
             );
             assert_eq!(stored.llm.default_model.as_deref(), Some("cheap"));
             assert_eq!(stored.outbound, OutboundPolicy::Public);
+            assert!(stored.demo, "the demo opt-in is saved");
             assert_eq!(
                 stored.llm.api_key.as_deref(),
                 Some("sk-ant-file-key-123456"),
@@ -961,6 +975,7 @@ pub(crate) mod tests {
                 Some("cheap"),
                 "and nothing else"
             );
+            assert!(stored.demo);
             assert_eq!(stored.outbound, OutboundPolicy::Private);
 
             let fresh = TenantSettingsStore::new(

@@ -137,13 +137,16 @@ pub struct EmbedSettings {
     pub keycloak_issuer: String,
     /// Audience to pin on customer tokens; `None` verifies signature + issuer
     /// + expiry only (pass-through of the webapp's own token).
+    ///
+    /// Required when the issuer is one anyone can sign up with.
     #[serde(default)]
     pub keycloak_audience: Option<String>,
-    /// Optional closed allowlist of customer email addresses. Empty ⇒ any
-    /// valid token from the realm is accepted (a company IdP already bounds
-    /// who exists). Non-empty ⇒ the token must carry a matching, verified
-    /// `email` claim — for installs whose IdP is open to the world (e.g. a
-    /// test install on Google OIDC, where anyone has an account).
+    /// Closed allowlist of customer email addresses. Empty ⇒ any valid token
+    /// from the realm is accepted, which only a company IdP may rely on: it
+    /// already bounds who exists. Non-empty ⇒ the token must carry a
+    /// matching, verified `email` claim. Required, with `keycloak_audience`,
+    /// when the issuer is one anyone can sign up with
+    /// ([`EmbedSettings::check_sign_in`]).
     #[serde(default)]
     pub allowed_emails: Vec<String>,
     /// The primary company MCP server this agent acts against, as the customer;
@@ -1319,6 +1322,112 @@ impl EmbedSettings {
                 .any(|allowed| allowed.eq_ignore_ascii_case(e))
         })
     }
+
+    /// Who may sign in, checked on every admin save and before a stored
+    /// agent is served. An issuer anyone can get an account with must be
+    /// bounded: by an audience pin,
+    /// since such an issuer signs tokens for every app built on it, and by
+    /// an email allowlist, since otherwise each new account is a new
+    /// customer with fresh per-user caps.
+    pub fn check_sign_in(&self) -> Result<(), String> {
+        let Some(provider) = public_issuer(&self.keycloak_issuer) else {
+            return Ok(());
+        };
+        if self
+            .keycloak_audience
+            .as_deref()
+            .is_none_or(|audience| audience.trim().is_empty())
+        {
+            return Err(format!(
+                "keycloak_audience is required: {provider} signs tokens for every app that uses it, so pin your app's client id"
+            ));
+        }
+        if self
+            .allowed_emails
+            .iter()
+            .all(|email| email.trim().is_empty())
+        {
+            return Err(format!(
+                "allowed_emails must name at least one address: anyone can sign in with {provider}, and every account would be a new customer"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An identity provider anyone can sign up with, by the issuer its tokens
+/// carry: the host, and the path the issuer starts with when only part of
+/// the host is open to everyone.
+struct PublicIssuer {
+    provider: &'static str,
+    host: &'static str,
+    path: &'static str,
+}
+
+const PUBLIC_ISSUERS: &[PublicIssuer] = &[
+    PublicIssuer {
+        provider: "Google",
+        host: "accounts.google.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "Apple",
+        host: "appleid.apple.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "Microsoft personal accounts",
+        host: "login.microsoftonline.com",
+        path: "/9188040d-6c67-4c5b-b112-36a304b66dad",
+    },
+    PublicIssuer {
+        provider: "GitLab.com",
+        host: "gitlab.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "Yahoo",
+        host: "api.login.yahoo.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "Facebook",
+        host: "www.facebook.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "LinkedIn",
+        host: "www.linkedin.com",
+        path: "",
+    },
+    PublicIssuer {
+        provider: "GitHub Actions",
+        host: "token.actions.githubusercontent.com",
+        path: "",
+    },
+];
+
+/// The provider behind `issuer` when it is one anyone can sign up with.
+/// Matched on the parsed host and path, so a scheme-less spelling, a port,
+/// userinfo, a trailing slash or dot, a change of case or a Unicode
+/// spelling of the host is the same issuer.
+pub fn public_issuer(issuer: &str) -> Option<&'static str> {
+    let issuer = issuer.trim();
+    let url = url::Url::parse(issuer)
+        .ok()
+        .filter(|url| url.has_host())
+        .or_else(|| url::Url::parse(&format!("https://{issuer}")).ok())?;
+    let host = url.host_str()?.trim_end_matches('.');
+    let path = url.path().to_ascii_lowercase();
+    PUBLIC_ISSUERS
+        .iter()
+        .find(|known| {
+            host == known.host
+                && path
+                    .strip_prefix(known.path)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+        .map(|known| known.provider)
 }
 
 #[cfg(test)]
@@ -1603,6 +1712,87 @@ requires = "admin""#,
         // Non-members and tokens with no email claim fail closed.
         assert!(!e.email_allowed(Some("other@example.com"), Some(true)));
         assert!(!e.email_allowed(None, Some(true)));
+    }
+
+    #[test]
+    fn public_issuers_are_known_however_they_are_spelled() {
+        for issuer in [
+            "https://accounts.google.com",
+            "https://accounts.google.com/",
+            "accounts.google.com",
+            " HTTPS://Accounts.Google.com ",
+            "http://accounts.google.com",
+            "https://accounts.google.com:443",
+            "https://accounts.google.com:8443/",
+            "accounts.google.com:443",
+            "https://accounts.google.com.",
+            "https://accounts.google.com..",
+            "https://accounts.google.com%2e",
+            "https://someone@accounts.google.com",
+            "https:/accounts.google.com",
+            "https://\u{ff41}ccounts.google.com",
+            "https://ACCOUNTS.GOOGLE.COM/?x=1#y",
+        ] {
+            assert_eq!(public_issuer(issuer), Some("Google"), "{issuer:?}");
+        }
+        assert_eq!(public_issuer("https://appleid.apple.com"), Some("Apple"));
+        assert_eq!(public_issuer("https://gitlab.com"), Some("GitLab.com"));
+        assert_eq!(
+            public_issuer(
+                "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"
+            ),
+            Some("Microsoft personal accounts")
+        );
+        assert_eq!(
+            public_issuer(
+                "https://login.microsoftonline.com/9188040D-6C67-4C5B-B112-36A304B66DAD/v2.0"
+            ),
+            Some("Microsoft personal accounts")
+        );
+        assert_eq!(
+            public_issuer("https://token.actions.githubusercontent.com"),
+            Some("GitHub Actions")
+        );
+        for issuer in [
+            "https://kc.example.test/realms/acme",
+            "https://login.microsoftonline.com/0b8f2c1e-1111-2222-3333-444455556666/v2.0",
+            "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dadx/v2.0",
+            "https://accounts.google.com.example.test",
+            "https://gitlab.example.test",
+            "https://accounts.google.com@kc.example.test/realms/acme",
+            "https://kc.example.test/accounts.google.com",
+            "https://xn--ccounts-google-com.example.test",
+            "",
+        ] {
+            assert_eq!(public_issuer(issuer), None, "{issuer:?}");
+        }
+    }
+
+    #[test]
+    fn a_public_issuer_needs_an_audience_and_an_email_allowlist() {
+        let google = |audience: Option<&str>, emails: &[&str]| EmbedSettings {
+            keycloak_issuer: "https://accounts.google.com".into(),
+            keycloak_audience: audience.map(str::to_string),
+            allowed_emails: emails.iter().map(|e| e.to_string()).collect(),
+            ..Default::default()
+        };
+        let refused = |embed: EmbedSettings, field: &str| {
+            let err = embed.check_sign_in().expect_err("must be refused");
+            assert!(err.starts_with(field) && err.contains("Google"), "{err}");
+        };
+        refused(google(None, &["me@example.com"]), "keycloak_audience");
+        refused(google(Some("  "), &["me@example.com"]), "keycloak_audience");
+        refused(google(Some("app-client"), &[]), "allowed_emails");
+        refused(google(Some("app-client"), &["", "  "]), "allowed_emails");
+        assert_eq!(
+            google(Some("app-client"), &["me@example.com"]).check_sign_in(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_company_issuer_needs_neither() {
+        assert_eq!(embed(&[], &[]).check_sign_in(), Ok(()));
     }
 
     /// `image.fetch` needs BOTH halves: a renderer to show what it stages, and

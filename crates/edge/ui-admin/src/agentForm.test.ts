@@ -30,6 +30,8 @@ const agent: Agent = {
   allowed_emails: [],
   keycloak_issuer: "https://kc.acme.test/realms/staff",
   keycloak_audience: null,
+  public_provider: null,
+  problem: null,
   allowed_tools: ["acme.list_orders", "acme.reports.*"],
   branding: {},
   data_tables: false,

@@ -204,6 +204,18 @@ export function Settings({ onLlmStatus }: { onLlmStatus: (s: api.LlmStatus) => v
             <input value={form.audit_retention_days} onChange={(e) => set("audit_retention_days", e.target.value)} inputMode="numeric" />
           </Section>
 
+          {view.demo_offered && (
+            <Section title="Demo page" blurb="Serve /demo/{agent}: a test page that signs in with Google and opens the agent's widget. Only an agent that accepts Google sign-in can be used from it.">
+              <label>Enabled</label>
+              <div className="check-row">
+                <label className="check">
+                  <input type="checkbox" checked={form.demo} disabled={readOnly} onChange={(e) => set("demo", e.target.checked)} />
+                  Serve the demo page
+                </label>
+              </div>
+            </Section>
+          )}
+
         </fieldset>
 
         <Section title="Outbound" blurb="Whether this tenant's outbound HTTP (OIDC discovery, MCP, token exchange) may reach private addresses. Set by the platform, not here: public refuses private and loopback addresses, as a cloud tenant is held to.">
