@@ -1047,6 +1047,56 @@ mod tests {
         .await;
     }
 
+    /// An agent on Google sign-in with no email allowlist does not load, the
+    /// error naming the agent and the field; with one and an audience pin it
+    /// serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_google_agent_without_an_email_allowlist_is_refused_at_load() {
+        use crate::agent::EmbedSettings;
+        use crate::analytics::run_edge_analytics_migrations;
+        use crate::tenant::run_edge_migrations;
+        use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+        use workforce_postgres::test_support::with_test_pool;
+
+        let with_emails = |emails: &[&str]| TenantSettings {
+            seed_agents: vec![EdgeAgent {
+                id: "public".into(),
+                embed: EmbedSettings {
+                    keycloak_issuer: "https://accounts.google.com".into(),
+                    keycloak_audience: Some("web-client".into()),
+                    allowed_emails: emails.iter().map(|e| e.to_string()).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..settings("default")
+        };
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            run_session_migrations(&pool).await.unwrap();
+            run_edge_analytics_migrations(&pool).await.unwrap();
+            run_edge_migrations(&pool).await.unwrap();
+            let infra = SharedInfra::for_tests_on(pool);
+            let Err(err) = TenantRuntime::build(with_emails(&[]), &infra).await else {
+                panic!("an open Google agent must not load");
+            };
+            let message = format!("{err:#}");
+            assert!(message.contains("building agent host public"), "{message}");
+            assert!(message.contains("allowed_emails"), "{message}");
+        })
+        .await;
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            run_session_migrations(&pool).await.unwrap();
+            run_edge_analytics_migrations(&pool).await.unwrap();
+            run_edge_migrations(&pool).await.unwrap();
+            let infra = SharedInfra::for_tests_on(pool);
+            let runtime = TenantRuntime::build(with_emails(&["me@example.com"]), &infra)
+                .await
+                .expect("a bounded Google agent loads");
+            assert!(runtime.host("public").is_some());
+        })
+        .await;
+    }
+
     /// An additional server a `public` tenant refuses as written, a loopback
     /// `http` one beside a public https primary, is left out of the agent when
     /// it is optional, and fails the build by field when it is required.

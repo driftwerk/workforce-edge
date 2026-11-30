@@ -63,6 +63,27 @@ config.
 Edge builds against the Workforce core crates, pinned to one revision in
 `Cargo.toml`. To work against a local core checkout, see `.cargo/config.toml`.
 
+## Who can sign in
+
+Each agent trusts one issuer (`[agents.embed] keycloak_issuer`), and every
+account it signs for is a customer with its own per-user limits. A company
+IdP bounds who that is. An issuer anyone can sign up with (Google, Apple,
+Microsoft personal accounts, GitLab.com, Yahoo) does not, so an agent on one
+needs both:
+
+- `keycloak_audience`: your app's client id. Such an issuer signs tokens for
+  every app built on it, and without the pin a token from any of them would do.
+- `allowed_emails`: the addresses the agent serves, matched against a
+  verified `email` claim.
+
+An agent without them is refused when it loads (from `edge.toml`, the
+database or a git config) and when an admin saves it, with an error naming
+the field.
+
+The `/demo/{agent}` test page (`[demo]`) signs testers in with Google. The
+`default` tenant serves it as `edge.toml` says; any other tenant only once it
+turns it on in its settings, so a new tenant starts without it.
+
 ## Behind a proxy
 
 The per-IP limits key on the client's address. Behind a reverse proxy or load

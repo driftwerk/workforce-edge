@@ -28,7 +28,8 @@ pub struct EdgeConfig {
     pub vellev: Option<VellevConfig>,
     pub llm: LlmConfig,
     /// The built-in manual test page (`/demo/{agent}`). Off by default; enable
-    /// only on test installs.
+    /// only on test installs. Served by the `default` tenant as written and
+    /// by any other tenant only once it opts in.
     #[serde(default)]
     pub demo: DemoConfig,
     /// The customer-facing agents this install serves.
@@ -172,7 +173,9 @@ impl std::fmt::Debug for TokenExchangeConfig {
 /// The `/demo/{agent}` manual test page: a host page that signs the tester in
 /// with Google and hands the id_token to the embedded widget — a stand-in for a
 /// real customer webapp. Serves nothing unless explicitly enabled, so a
-/// production install never exposes it by accident.
+/// production install never exposes it by accident. In the file it is the
+/// install's offer, which the `default` tenant takes as written and any other
+/// tenant only by opting in through its settings.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DemoConfig {
     /// Master switch; `false` (default) ⇒ `/demo/{agent}` is 404.
@@ -182,6 +185,15 @@ pub struct DemoConfig {
     /// Public by design (it ships to every browser); required when enabled.
     #[serde(default)]
     pub google_client_id: Option<String>,
+}
+
+impl DemoConfig {
+    /// The client id the page signs in with, when the page is served.
+    pub fn served_client_id(&self) -> Option<&str> {
+        self.google_client_id
+            .as_deref()
+            .filter(|id| self.enabled && !id.trim().is_empty())
+    }
 }
 
 /// LLM provider selection, credentials, and tier resolution.

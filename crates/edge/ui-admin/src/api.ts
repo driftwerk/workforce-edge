@@ -715,9 +715,14 @@ export interface SettingsUpdate {
   admin: AdminSettings | null;
   limits: TenantLimits;
   audit: AuditSettings | null;
+  /** The tenant's opt-in to the install's `/demo/{agent}` page. */
+  demo: boolean;
 }
 
 export interface SettingsView extends SettingsUpdate {
+  /** Whether `demo` decides anything: the install offers the page and this
+   *  is not the `default` tenant, which follows the install's file. */
+  demo_offered: boolean;
   /** How this tenant's outbound HTTP is held; shown, never edited here. */
   outbound: Outbound;
   llm_status: LlmStatus;
@@ -884,6 +889,9 @@ export type TokenVerdict =
 export interface OidcCheck {
   /** The document's issuer is the one asked for (a trailing slash aside). */
   issuer_matches: boolean;
+  /** The provider, when anyone can sign up with this issuer: an agent on it
+   *  needs an audience and an email allowlist. */
+  public_provider: string | null;
   report: IssuerReport;
   /** Null when no token was sent. */
   token: TokenVerdict | null;

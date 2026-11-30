@@ -976,8 +976,8 @@ async fn public_widget_asset(path: Option<Path<String>>) -> Response {
 }
 
 /// `GET /demo/{agent}` — the built-in manual test page (see [`crate::demo`]).
-/// 404 unless `[demo] enabled` with a Google client id AND the agent exists, so
-/// production installs expose nothing here. Carries no secret: the page holds
+/// 404 unless the tenant serves the page (see [`TenantSettings::for_tenant`])
+/// AND the agent exists, so production installs expose nothing here. Carries no secret: the page holds
 /// only the public Google client id; the tester's own sign-in produces the
 /// token, which then flows through the exact same widget handshake and WS auth
 /// as a real customer page.
@@ -992,11 +992,13 @@ async fn public_demo(
     if !tenant.rate_limiter.check(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    let enabled = tenant.demo.enabled && tenant.demo.google_client_id.is_some();
-    if !enabled || tenant.host(&agent_id).is_none() {
+    let Some(client_id) = tenant
+        .demo
+        .served_client_id()
+        .filter(|_| tenant.host(&agent_id).is_some())
+    else {
         return StatusCode::NOT_FOUND.into_response();
-    }
-    let client_id = tenant.demo.google_client_id.as_deref().unwrap_or_default();
+    };
     let body = crate::demo::demo_html(&agent_id, client_id);
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
 }
@@ -2800,6 +2802,11 @@ struct SettingsView<'a> {
     limits: crate::tenant::TenantLimits,
     audit: &'a Option<crate::config::AuditConfig>,
     outbound: OutboundPolicy,
+    /// Whether the tenant has opted in to the install's demo page.
+    demo: bool,
+    /// Whether that opt-in decides anything: the install offers the page and
+    /// the tenant is not `default`, which follows the file.
+    demo_offered: bool,
     llm_status: LlmStatus,
     has_llm_key: bool,
     has_token_exchange_secret: bool,
@@ -2831,7 +2838,10 @@ fn no_settings_store() -> Response {
 }
 
 /// `GET /admin/api/settings` — the tenant's settings, secrets omitted.
-async fn admin_settings(ServedTenant(tenant): ServedTenant) -> Response {
+async fn admin_settings(
+    State(state): State<Arc<EdgeState>>,
+    ServedTenant(tenant): ServedTenant,
+) -> Response {
     let stored = match &tenant.settings_store {
         Some(store) => match store.load().await {
             Ok(stored) => stored,
@@ -2852,6 +2862,8 @@ async fn admin_settings(ServedTenant(tenant): ServedTenant) -> Response {
         limits: settings.limits,
         audit: &settings.audit,
         outbound: settings.outbound,
+        demo: settings.demo,
+        demo_offered: state.config.demo.served_client_id().is_some() && !tenant.id.is_default(),
         llm_status: tenant.llm_status.current(),
         has_llm_key: settings.has_llm_key(),
         has_token_exchange_secret: settings.has_token_exchange_secret(),
@@ -2882,6 +2894,9 @@ struct SettingsUpdate {
     limits: crate::tenant::TenantLimits,
     #[serde(default)]
     audit: Option<crate::config::AuditConfig>,
+    /// The demo page opt-in; absent keeps the stored one.
+    #[serde(default)]
+    demo: Option<bool>,
 }
 
 /// `previous` with the fields `update` names replaced: the merge is on the
@@ -3011,6 +3026,7 @@ async fn admin_settings_put(
         limits: update.limits,
         audit: update.audit,
         outbound: base.outbound,
+        demo: update.demo.unwrap_or(base.demo),
     };
     if let Err(e) = store.save(&next).await {
         tracing::error!(tenant = %tenant.id, error = %e, "saving settings failed");
@@ -3316,7 +3332,7 @@ async fn admin_setup(ServedTenant(tenant): ServedTenant) -> Response {
         mcp,
         origins,
         oidc,
-        demo: tenant.demo.enabled && tenant.demo.google_client_id.is_some(),
+        demo: tenant.demo.served_client_id().is_some(),
         complete: llm_key && !hosts.is_empty() && mcp && origins && oidc,
     })
     .into_response()
@@ -3384,8 +3400,10 @@ struct OidcCheckBody {
 /// `POST /admin/api/oidc/check` — fetch an issuer's discovery document and
 /// JWKS under the tenant's outbound policy and report what they say; with
 /// a `token`, verify it through the very validator the public socket uses
-/// for this issuer and audience. A read, logged not audited. 422 names an
-/// issuer that could not be read. Guarded.
+/// for this issuer and audience. `public_provider` names an issuer anyone
+/// can sign up with, whose agents need an audience and an email allowlist.
+/// A read, logged not audited. 422 names an issuer that could not be read.
+/// Guarded.
 async fn admin_oidc_check(
     ServedTenant(tenant): ServedTenant,
     operator: axum::Extension<Operator>,
@@ -3438,6 +3456,7 @@ async fn admin_oidc_check(
     axum::Json(serde_json::json!({
         "ok": true,
         "issuer_matches": issuer_matches,
+        "public_provider": crate::agent::public_issuer(issuer),
         "report": report,
         "token": token,
     }))
@@ -3837,6 +3856,7 @@ fn tidy_embed(embed: &mut EmbedSettings) {
         p.url = p.url.trim().to_string();
     }
     tidy_grants(&mut embed.tool_grants);
+    embed.allowed_emails = tidy_names(std::mem::take(&mut embed.allowed_emails));
     embed.image_hosts = tidy_names(std::mem::take(&mut embed.image_hosts))
         .into_iter()
         .map(|h| h.to_ascii_lowercase())
@@ -3921,7 +3941,8 @@ impl EmbedChecks {
 }
 
 /// Shape checks on the integration slice of an embed, shared by create, edit
-/// and import. Each error names the field, so the 422 says what to fix. An
+/// and import. Each error names the field, so the 422 says what to fix. Who
+/// may sign in is checked on every save, whatever it touches. An
 /// MCP URL is checked against the tenant's outbound `policy` as written;
 /// reachability is not checked here.
 fn validate_embed(
@@ -3929,6 +3950,7 @@ fn validate_embed(
     checks: EmbedChecks,
     policy: OutboundPolicy,
 ) -> std::result::Result<(), String> {
+    embed.check_sign_in()?;
     if checks.mcp {
         if let Some(mcp) = &embed.mcp {
             check_mcp_url("mcp.url", &mcp.url, policy)?;
@@ -8930,6 +8952,55 @@ mod tenant_tests {
         .await;
     }
 
+    /// The demo opt-in saves with the settings and a save that leaves it out
+    /// keeps it. It decides nothing for `default`, which follows the file,
+    /// so the page says the toggle is not offered and the page stays off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settings_save_keeps_the_demo_opt_in_and_default_follows_the_file() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let (state, store, cookie) = settings_fixture(pool).await;
+            let get = |path: &'static str| send(&state, request(Method::GET, path, &cookie, None));
+            let (_, body) = get("/admin/api/settings").await;
+            let mut doc = json(&body);
+            assert_eq!(doc["demo"], false);
+            assert_eq!(doc["demo_offered"], false, "default follows the file");
+            doc.as_object_mut()
+                .unwrap()
+                .retain(|field, _| !["outbound", "demo_offered"].contains(&field.as_str()));
+
+            doc["demo"] = Value::from(true);
+            let (status, body) = send(
+                &state,
+                request(
+                    Method::PUT,
+                    "/admin/api/settings",
+                    &cookie,
+                    Some(doc.clone()),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(store.load().await.unwrap().unwrap().demo);
+
+            doc.as_object_mut().unwrap().remove("demo");
+            let (status, body) = send(
+                &state,
+                request(Method::PUT, "/admin/api/settings", &cookie, Some(doc)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(store.load().await.unwrap().unwrap().demo, "absent keeps it");
+            let (_, body) = get("/admin/api/settings").await;
+            assert_eq!(json(&body)["demo"], true);
+            let (_, body) = get("/admin/api/setup").await;
+            assert_eq!(json(&body)["demo"], false, "the file offers no page");
+        })
+        .await;
+    }
+
     /// A settings save rebuilds the tenant on the new values; one that names
     /// a secret, the outbound policy (the platform's to set), an unknown
     /// provider, a provider outside the file's allowlist, or settings the
@@ -10599,6 +10670,96 @@ mod tenant_tests {
         .await;
     }
 
+    /// An agent on Google sign-in is refused, by create and by every edit,
+    /// without both an audience pin and an email allowlist, the 422 naming
+    /// the field to fix and nothing stored; with both it is created and
+    /// takes edits to its other fields.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_google_agent_without_an_audience_or_an_allowlist_is_refused_on_save() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let (state, runtime, cookie) = agent_fixture(pool, None).await;
+            let save = |method: Method, path: &str, body: Value| {
+                send(&state, request(method, path, &cookie, Some(body)))
+            };
+            let refused = |body: &str, field: &str| {
+                let error = json(body)["error"].as_str().unwrap_or_default().to_string();
+                assert!(
+                    error.starts_with(field) && error.contains("Google"),
+                    "{body}"
+                );
+            };
+            let google = |audience: Value, emails: Value| {
+                let mut body = create_body("public");
+                body["keycloak_issuer"] = "https://accounts.google.com".into();
+                body["keycloak_audience"] = audience;
+                body["allowed_emails"] = emails;
+                body
+            };
+
+            for (body, field) in [
+                (
+                    google(Value::Null, serde_json::json!(["me@example.com"])),
+                    "keycloak_audience",
+                ),
+                (
+                    google("web-client".into(), serde_json::json!([])),
+                    "allowed_emails",
+                ),
+                (
+                    google("web-client".into(), serde_json::json!([" ", ""])),
+                    "allowed_emails",
+                ),
+            ] {
+                let (status, body) = save(Method::POST, "/admin/api/agents", body).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                refused(&body, field);
+                assert!(!runtime.config_store.exists("public").await.unwrap());
+            }
+
+            let (status, body) = save(
+                Method::POST,
+                "/admin/api/agents",
+                google("web-client".into(), serde_json::json!([" me@example.com "])),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (agent, _) = listed_agent(&state, &cookie, "public").await;
+            assert_eq!(
+                agent["allowed_emails"],
+                serde_json::json!(["me@example.com"])
+            );
+
+            for (edit, field) in [
+                (serde_json::json!({"allowed_emails": []}), "allowed_emails"),
+                (
+                    serde_json::json!({"keycloak_audience": null}),
+                    "keycloak_audience",
+                ),
+            ] {
+                let (status, body) = save(Method::PUT, "/admin/api/agents/public", edit).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                refused(&body, field);
+            }
+            let (status, body) = save(
+                Method::PUT,
+                "/admin/api/agents/public",
+                serde_json::json!({"welcome": "hi"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (agent, _) = listed_agent(&state, &cookie, "public").await;
+            assert_eq!(
+                agent["allowed_emails"],
+                serde_json::json!(["me@example.com"])
+            );
+            assert_eq!(agent["keycloak_audience"], "web-client");
+        })
+        .await;
+    }
+
     /// Two agents with nothing to bind or dial, one of them `support`, which
     /// the fixture already mounts.
     const CAPPED_IMPORT_REPO: &[(&str, &str)] = &[
@@ -11276,6 +11437,7 @@ mod tenant_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let check = json(&body);
         assert_eq!(check["issuer_matches"], true);
+        assert_eq!(check["public_provider"], Value::Null, "a company realm");
         assert_eq!(check["report"]["issuer"], issuer);
         assert_eq!(check["report"]["jwks_uri"], format!("{}/jwks", idp.uri()));
         assert_eq!(check["report"]["algs"], serde_json::json!(["RS256"]));

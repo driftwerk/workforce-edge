@@ -218,6 +218,18 @@ describe("step validation", () => {
     expect(validateStep("oidc", { ...s, issuer: "auth.acme.test" })).toBe("The issuer must be an http(s) URL.");
   });
 
+  it("needs an audience and an email allowlist when anyone can sign up with the issuer", () => {
+    const google = { ...filled(), public_provider: "Google", emails: " me@acme.test \n\n" };
+    expect(validateStep("oidc", google)).toBeNull();
+    expect(validateStep("oidc", { ...google, audience: " " })).toBe(
+      "Google signs tokens for every app that uses it: enter your app's client id as the audience.",
+    );
+    expect(validateStep("oidc", { ...google, emails: " \n " })).toBe(
+      "Anyone can sign in with Google: list the email addresses the agent serves.",
+    );
+    expect(validateStep("oidc", { ...filled(), audience: "", emails: "" })).toBeNull();
+  });
+
   it("needs a name that slugs and a persona", () => {
     const s = filled();
     expect(validateStep("agent", s)).toBeNull();
@@ -299,6 +311,15 @@ describe("request bodies", () => {
     expect(body.keycloak_audience).toBeNull();
     expect(body.allowed_origins).toEqual(["https://app.acme.test"]);
     expect(JSON.stringify(agentCreateBody(s))).not.toContain("sk-ant-1");
+  });
+
+  it("sends the email allowlist on create and edit, one address per line", () => {
+    const s = { ...filled(), emails: " me@acme.test \n\nyou@acme.test" };
+    expect(agentCreateBody(s).allowed_emails).toEqual(["me@acme.test", "you@acme.test"]);
+    expect(agentEditBody(s).allowed_emails).toEqual(["me@acme.test", "you@acme.test"]);
+    expect(prefill("anthropic", { ...agent, allowed_emails: ["me@acme.test", "you@acme.test"] }).emails).toBe(
+      "me@acme.test\nyou@acme.test",
+    );
   });
 
   it("binds the issuer in the spelling the check verified", () => {

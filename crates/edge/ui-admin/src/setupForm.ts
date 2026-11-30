@@ -44,6 +44,11 @@ export interface SetupState {
    *  spelling; blank until one succeeds, so the step is not passable on
    *  an unchecked issuer. */
   issuer_checked: string;
+  /** The provider the last check said anyone can sign up with; null for a
+   *  company issuer, or before a check. */
+  public_provider: string | null;
+  /** The customers' email addresses, one per line. */
+  emails: string;
   name: string;
   persona: string;
   welcome: string;
@@ -62,6 +67,8 @@ export function emptyState(provider: string): SetupState {
     issuer: "",
     audience: "",
     issuer_checked: "",
+    public_provider: null,
+    emails: "",
     name: "",
     persona: "",
     welcome: "",
@@ -85,6 +92,7 @@ export function prefill(provider: string, agent: Agent | null): SetupState {
     issuer: agent.keycloak_issuer,
     audience: agent.keycloak_audience ?? "",
     issuer_checked: agent.keycloak_issuer.trim(),
+    emails: agent.allowed_emails.join("\n"),
     name: agent.display_name,
     persona: [id.identity, id.soul, id.agents, id.tools].find((f) => f.trim()) ?? "",
     welcome: agent.welcome,
@@ -163,6 +171,12 @@ export function normaliseOrigin(raw: string): string | null {
   return url.origin;
 }
 
+const lines = (s: string): string[] =>
+  s
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
 /** What stops the operator leaving `step`, or null when they may. The
  *  key step is passable on a key already stored (`keyStored`), since the
  *  wizard never reads a stored key back. */
@@ -186,6 +200,10 @@ export function validateStep(step: Step, s: SetupState, keyStored = false): stri
       const issuer = s.issuer.trim();
       if (!httpUrl(issuer)) return "The issuer must be an http(s) URL.";
       if (!s.issuer_checked || s.issuer_checked !== issuer) return "Check the issuer first.";
+      if (s.public_provider && !s.audience.trim())
+        return `${s.public_provider} signs tokens for every app that uses it: enter your app's client id as the audience.`;
+      if (s.public_provider && lines(s.emails).length === 0)
+        return `Anyone can sign in with ${s.public_provider}: list the email addresses the agent serves.`;
       return null;
     }
     case "agent":
@@ -220,7 +238,8 @@ export function toggleTool(s: SetupState, name: string, on: boolean): string[] {
 }
 
 /** The embed slice every agent body carries: MCP (or none), the chosen
- *  tools, the origin and the issuer in the spelling the check verified.
+ *  tools, the origin, the issuer in the spelling the check verified, and
+ *  the email allowlist.
  *  The credential key is present only when one was typed, so a create
  *  sends none and an edit keeps the stored one (see `McpEdit`). */
 function embedSlice(s: SetupState) {
@@ -229,6 +248,7 @@ function embedSlice(s: SetupState) {
     allowed_origins: [normaliseOrigin(s.origin) ?? s.origin.trim()],
     keycloak_issuer: s.issuer_checked || s.issuer.trim(),
     keycloak_audience: s.audience.trim() || null,
+    allowed_emails: lines(s.emails),
     allowed_tools: s.skip_mcp ? [] : s.tools,
     mcp: s.skip_mcp
       ? null
@@ -249,7 +269,6 @@ export function agentCreateBody(s: SetupState): AgentCreate {
     display_name: s.name.trim(),
     identity: identityFiles(s),
     welcome: s.welcome.trim(),
-    allowed_emails: [],
     branding: {},
     ...embedSlice(s),
   };

@@ -34,6 +34,7 @@ export interface SettingsForm {
   turns_per_day_alarm: string;
   audit_enabled: boolean;
   audit_retention_days: string;
+  demo: boolean;
 }
 
 const str = (v: string | number | null | undefined): string =>
@@ -68,6 +69,7 @@ export function toForm(view: SettingsUpdate): SettingsForm {
     turns_per_day_alarm: str(view.limits.turns_per_day_alarm),
     audit_enabled: view.audit?.enabled ?? false,
     audit_retention_days: str(view.audit?.retention_days ?? 14),
+    demo: view.demo,
   };
 }
 
@@ -164,6 +166,7 @@ export function toUpdate(form: SettingsForm, base: SettingsUpdate): UpdateResult
       audit: form.audit_enabled || base.audit
         ? { enabled: form.audit_enabled, retention_days: int("audit retention", form.audit_retention_days, 1) }
         : null,
+      demo: form.demo,
     };
     return { ok: true, body };
   } catch (e) {
