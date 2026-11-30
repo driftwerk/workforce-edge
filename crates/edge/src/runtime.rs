@@ -40,6 +40,8 @@ pub struct TenantRuntime {
     pub id: TenantId,
     pub name: String,
     hosts: std::sync::RwLock<HashMap<String, Arc<AgentHost>>>,
+    /// Stored agents that are not served, by id; see [`RefusedAgent`].
+    refused: std::sync::RwLock<HashMap<String, RefusedAgent>>,
     /// Per-IP flood guard, checked before any crypto.
     pub(crate) rate_limiter: RateLimiter,
     /// Per-user turn budget, checked once the caller is verified. The per-IP
@@ -120,6 +122,24 @@ pub struct SyncReport {
     pub training: usize,
 }
 
+/// A stored agent that is not served because who may sign in to it is not
+/// bounded ([`crate::agent::EmbedSettings::check_sign_in`]). It stays in the
+/// store and the admin list, flagged with the problem, until an edit or a
+/// commit fixes it, so one such agent never stops its tenant from starting.
+#[derive(Clone)]
+pub(crate) struct RefusedAgent {
+    pub(crate) agent: Arc<EdgeAgent>,
+    pub(crate) problem: String,
+}
+
+/// The tenant's agents once mounted: the hosts that serve and the agents
+/// refused.
+#[derive(Default)]
+struct Mounted {
+    hosts: HashMap<String, Arc<AgentHost>>,
+    refused: HashMap<String, RefusedAgent>,
+}
+
 /// The inputs `AgentHost::build` needs, kept so the admin API can rebuild a host
 /// after an edit without threading them through every call.
 pub(crate) struct RebuildDeps {
@@ -161,6 +181,37 @@ impl RebuildDeps {
             Arc::clone(&self.plan_usage),
         )
         .await
+    }
+
+    /// Mount `agents`: a host for each, except an agent whose sign-in is
+    /// not bounded, which is refused and logged by agent and field. Any
+    /// other build failure fails the whole mount.
+    async fn mount(
+        &self,
+        tenant: &TenantId,
+        agents: impl IntoIterator<Item = Arc<EdgeAgent>>,
+    ) -> Result<Mounted> {
+        let mut mounted = Mounted::default();
+        for agent in agents {
+            let id = agent.id.clone();
+            match agent.embed.check_sign_in() {
+                Err(problem) => {
+                    tracing::error!(
+                        tenant = %tenant, agent = %id, %problem,
+                        "agent not served until its sign-in is bounded"
+                    );
+                    mounted.refused.insert(id, RefusedAgent { agent, problem });
+                }
+                Ok(()) => {
+                    let host = self
+                        .build_host(agent)
+                        .await
+                        .wrap_err_with(|| format!("building agent host {id}"))?;
+                    mounted.hosts.insert(id, Arc::new(host));
+                }
+            }
+        }
+        Ok(mounted)
     }
 }
 
@@ -432,14 +483,7 @@ impl TenantRuntime {
             outbound: settings.outbound,
             plan_usage: Arc::clone(&plan_usage),
         };
-        let mut hosts = HashMap::new();
-        for agent in &agents {
-            let host = rebuild
-                .build_host(Arc::clone(agent))
-                .await
-                .wrap_err_with(|| format!("building agent host {}", agent.id))?;
-            hosts.insert(agent.id.clone(), Arc::new(host));
-        }
+        let Mounted { hosts, refused } = rebuild.mount(&tenant, agents.iter().cloned()).await?;
         let admin = settings
             .admin_with_session_key(infra.session_root.as_deref())
             .map(|cfg| AdminAuth::new(&cfg, tenant.clone(), settings.outbound))
@@ -449,6 +493,7 @@ impl TenantRuntime {
             id: tenant,
             name: settings.name.clone(),
             hosts: std::sync::RwLock::new(hosts),
+            refused: std::sync::RwLock::new(refused),
             rate_limiter: RateLimiter::new(
                 settings.limits.rate_limit_per_min,
                 Duration::from_secs(60),
@@ -546,6 +591,7 @@ impl TenantRuntime {
             id: tenant.clone(),
             name: settings.name.clone(),
             hosts: std::sync::RwLock::new(hosts),
+            refused: std::sync::RwLock::default(),
             rate_limiter: RateLimiter::new(
                 settings.limits.rate_limit_per_min,
                 Duration::from_secs(60),
@@ -612,9 +658,9 @@ impl TenantRuntime {
 
     /// What the tenant has used of its plan, counted from its own stores
     /// (cached for a minute, dropped by the writes that move a counter) and
-    /// its mounted hosts.
+    /// the agents it holds.
     pub async fn usage(&self) -> Result<Usage> {
-        self.plan_usage.usage(self.host_count()).await
+        self.plan_usage.usage(self.agent_count()).await
     }
 
     /// The artifact store the tenant's files live in, when the install keeps
@@ -772,17 +818,13 @@ impl TenantRuntime {
 
         // Rebuild every host from the fresh config (branding included in it).
         let stored = self.config_store.load_all().await?;
-        let mut new_hosts = HashMap::with_capacity(stored.len());
-        for a in stored {
-            let id = a.id.clone();
-            let host = self
-                .rebuild
-                .build_host(Arc::new(a))
-                .await
-                .wrap_err_with(|| format!("rebuilding host {id} on git sync"))?;
-            new_hosts.insert(id, Arc::new(host));
-        }
-        let retired = std::mem::replace(&mut *self.hosts.write().expect("hosts lock"), new_hosts);
+        let Mounted { hosts, refused } = self
+            .rebuild
+            .mount(&self.id, stored.into_iter().map(Arc::new))
+            .await
+            .wrap_err("rebuilding hosts on git sync")?;
+        let retired = std::mem::replace(&mut *self.hosts.write().expect("hosts lock"), hosts);
+        *self.refused.write().expect("refused lock") = refused;
         retired.values().for_each(|host| host.retire());
         *self.last_synced_sha.lock().expect("sync sha") = Some(sha.clone());
         tracing::info!(
@@ -856,10 +898,52 @@ impl TenantRuntime {
         self.hosts.read().expect("hosts lock").len()
     }
 
-    /// Unmount an agent host. Caller must hold `edit_lock` to serialize against
-    /// concurrent edits/creates.
-    pub(crate) fn remove_host(&self, agent_id: &str) {
+    /// The stored agents that are not served (for the admin list).
+    pub(crate) fn refused_agents(&self) -> Vec<RefusedAgent> {
+        self.refused
+            .read()
+            .expect("refused lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// An agent's config by id, served or refused: what an admin edit,
+    /// restore or delete starts from.
+    pub(crate) fn agent(&self, agent_id: &str) -> Option<Arc<EdgeAgent>> {
+        self.host(agent_id)
+            .map(|host| Arc::clone(host.agent()))
+            .or_else(|| {
+                self.refused
+                    .read()
+                    .expect("refused lock")
+                    .get(agent_id)
+                    .map(|refused| Arc::clone(&refused.agent))
+            })
+    }
+
+    /// Every agent the tenant holds, served or refused.
+    pub(crate) fn all_agents(&self) -> Vec<Arc<EdgeAgent>> {
+        let served = self.all_hosts();
+        let refused = self.refused.read().expect("refused lock");
+        served
+            .iter()
+            .map(|host| Arc::clone(host.agent()))
+            .chain(refused.values().map(|refused| Arc::clone(&refused.agent)))
+            .collect()
+    }
+
+    /// Number of agents the tenant holds, served or refused: what its plan
+    /// counts and what an install keeps at least one of.
+    pub(crate) fn agent_count(&self) -> usize {
+        self.host_count() + self.refused.read().expect("refused lock").len()
+    }
+
+    /// Unmount an agent, served or refused. Caller must hold `edit_lock` to
+    /// serialize against concurrent edits/creates.
+    pub(crate) fn remove_agent(&self, agent_id: &str) {
         let removed = self.hosts.write().expect("hosts lock").remove(agent_id);
+        self.refused.write().expect("refused lock").remove(agent_id);
         removed.iter().for_each(|host| host.retire());
     }
 
@@ -896,6 +980,10 @@ impl TenantRuntime {
             .write()
             .expect("hosts lock")
             .insert(agent.id.clone(), Arc::new(host));
+        self.refused
+            .write()
+            .expect("refused lock")
+            .remove(&agent.id);
         replaced.iter().for_each(|host| host.retire());
         Ok(())
     }
@@ -1047,11 +1135,11 @@ mod tests {
         .await;
     }
 
-    /// An agent on Google sign-in with no email allowlist does not load, the
-    /// error naming the agent and the field; with one and an audience pin it
-    /// serves.
+    /// A stored agent on Google sign-in with no email allowlist is not
+    /// served, the problem naming the field, while the tenant starts and
+    /// serves its other agents; once bounded it serves.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_google_agent_without_an_email_allowlist_is_refused_at_load() {
+    async fn an_unbounded_google_agent_is_refused_alone_and_the_tenant_starts() {
         use crate::agent::EmbedSettings;
         use crate::analytics::run_edge_analytics_migrations;
         use crate::tenant::run_edge_migrations;
@@ -1059,16 +1147,22 @@ mod tests {
         use workforce_postgres::test_support::with_test_pool;
 
         let with_emails = |emails: &[&str]| TenantSettings {
-            seed_agents: vec![EdgeAgent {
-                id: "public".into(),
-                embed: EmbedSettings {
-                    keycloak_issuer: "https://accounts.google.com".into(),
-                    keycloak_audience: Some("web-client".into()),
-                    allowed_emails: emails.iter().map(|e| e.to_string()).collect(),
+            seed_agents: vec![
+                EdgeAgent {
+                    id: "public".into(),
+                    embed: EmbedSettings {
+                        keycloak_issuer: "https://accounts.google.com".into(),
+                        keycloak_audience: Some("web-client".into()),
+                        allowed_emails: emails.iter().map(|e| e.to_string()).collect(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            }],
+                EdgeAgent {
+                    id: "staff".into(),
+                    ..Default::default()
+                },
+            ],
             ..settings("default")
         };
         with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
@@ -1076,12 +1170,24 @@ mod tests {
             run_edge_analytics_migrations(&pool).await.unwrap();
             run_edge_migrations(&pool).await.unwrap();
             let infra = SharedInfra::for_tests_on(pool);
-            let Err(err) = TenantRuntime::build(with_emails(&[]), &infra).await else {
-                panic!("an open Google agent must not load");
-            };
-            let message = format!("{err:#}");
-            assert!(message.contains("building agent host public"), "{message}");
-            assert!(message.contains("allowed_emails"), "{message}");
+            let runtime = TenantRuntime::build(with_emails(&[]), &infra)
+                .await
+                .expect("the tenant starts");
+            assert!(runtime.host("staff").is_some(), "the other agent serves");
+            assert!(runtime.host("public").is_none(), "the open one does not");
+            let refused = runtime.refused_agents();
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].agent.id, "public");
+            assert!(
+                refused[0].problem.starts_with("allowed_emails"),
+                "{}",
+                refused[0].problem
+            );
+            assert_eq!(runtime.agent_count(), 2);
+            assert_eq!(
+                runtime.agent("public").map(|a| a.id.clone()).as_deref(),
+                Some("public")
+            );
         })
         .await;
         with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
@@ -1093,6 +1199,7 @@ mod tests {
                 .await
                 .expect("a bounded Google agent loads");
             assert!(runtime.host("public").is_some());
+            assert!(runtime.refused_agents().is_empty());
         })
         .await;
     }

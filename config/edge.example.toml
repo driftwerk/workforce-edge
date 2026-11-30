@@ -130,8 +130,9 @@ keycloak_issuer = "https://auth.harbor.example/realms/harbor"
 # Customers' email addresses, matched whole and case-insensitively against a
 # verified `email` claim. Empty admits everyone the issuer signs for, which
 # only a company IdP bounds. An issuer anyone can sign up with (Google, Apple,
-# Microsoft personal accounts, GitLab.com, Yahoo) needs both this list and
-# keycloak_audience, or the agent is refused at load and on save:
+# Microsoft personal accounts, GitLab.com, Yahoo, Facebook, LinkedIn, GitHub
+# Actions) needs both this list and keycloak_audience, or the agent is not
+# served and its saves are refused:
 # keycloak_issuer = "https://accounts.google.com"
 # keycloak_audience = "123-abc.apps.googleusercontent.com"
 # allowed_emails = ["tester@harbor.example"]

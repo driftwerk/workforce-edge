@@ -44,8 +44,8 @@ export interface SetupState {
    *  spelling; blank until one succeeds, so the step is not passable on
    *  an unchecked issuer. */
   issuer_checked: string;
-  /** The provider the last check said anyone can sign up with; null for a
-   *  company issuer, or before a check. */
+  /** The provider anyone can sign up with, from the stored agent or the
+   *  last check; null for a company issuer. */
   public_provider: string | null;
   /** The customers' email addresses, one per line. */
   emails: string;
@@ -92,6 +92,7 @@ export function prefill(provider: string, agent: Agent | null): SetupState {
     issuer: agent.keycloak_issuer,
     audience: agent.keycloak_audience ?? "",
     issuer_checked: agent.keycloak_issuer.trim(),
+    public_provider: agent.public_provider,
     emails: agent.allowed_emails.join("\n"),
     name: agent.display_name,
     persona: [id.identity, id.soul, id.agents, id.tools].find((f) => f.trim()) ?? "",

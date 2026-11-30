@@ -68,17 +68,19 @@ Edge builds against the Workforce core crates, pinned to one revision in
 Each agent trusts one issuer (`[agents.embed] keycloak_issuer`), and every
 account it signs for is a customer with its own per-user limits. A company
 IdP bounds who that is. An issuer anyone can sign up with (Google, Apple,
-Microsoft personal accounts, GitLab.com, Yahoo) does not, so an agent on one
-needs both:
+Microsoft personal accounts, GitLab.com, Yahoo, Facebook, LinkedIn, GitHub
+Actions) does not, so an agent on one needs both:
 
 - `keycloak_audience`: your app's client id. Such an issuer signs tokens for
   every app built on it, and without the pin a token from any of them would do.
 - `allowed_emails`: the addresses the agent serves, matched against a
   verified `email` claim.
 
-An agent without them is refused when it loads (from `edge.toml`, the
-database or a git config) and when an admin saves it, with an error naming
-the field.
+An admin save or import without them is refused with an error naming the
+field. A stored agent without them (from `edge.toml`, the database or a git
+config) is not served: the error is logged by agent and field, the admin
+lists the agent with the problem until an edit or a commit fixes it, and
+every other agent keeps serving.
 
 The `/demo/{agent}` test page (`[demo]`) signs testers in with Google. The
 `default` tenant serves it as `edge.toml` says; any other tenant only once it

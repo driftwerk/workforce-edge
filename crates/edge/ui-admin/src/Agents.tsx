@@ -205,6 +205,11 @@ function AgentCard({
           {a.allowed_emails.length ? `${a.allowed_emails.length} allow-listed` : "any verified email"}
         </dd>
       </dl>
+      {a.problem && (
+        <p className="note">
+          Not served: {a.problem}. {api.isGitManaged() ? "Fix it in the config repository." : "Edit the agent to fix it."}
+        </p>
+      )}
       <div className="actions">
         <button className="btn-sm" onClick={onEdit}>
           Edit
@@ -741,6 +746,7 @@ function AgentEditor({
         </div>
       </div>
       {error && <p className="err">{error}</p>}
+      {agent?.problem && <p className="note">Not served until this is fixed: {agent.problem}.</p>}
       {readOnly && (
         <p className="banner-info">
           This agent is managed in git — view only. Edit its config, appearance, and training in the
@@ -831,7 +837,7 @@ function AgentEditor({
           </label>
           <input value={issuer} onChange={(e) => setIssuer(e.target.value)} placeholder="https://accounts.google.com" />
           <label>
-            Audience<span className="hint">optional; pins tokens to your app</span>
+            Audience<span className="hint">pins tokens to your app; required on a public sign-in such as Google</span>
           </label>
           <input value={audience} onChange={(e) => setAudience(e.target.value)} placeholder="your-oauth-client-id" />
           <label>
@@ -839,7 +845,7 @@ function AgentEditor({
           </label>
           <textarea rows={3} value={origins} onChange={(e) => setOrigins(e.target.value)} placeholder="https://app.company.com" />
           <label>
-            Allowed emails<span className="hint">one per line; empty = any verified account</span>
+            Allowed emails<span className="hint">one per line; empty = any verified account, which a public sign-in may not be</span>
           </label>
           <textarea rows={3} value={emails} onChange={(e) => setEmails(e.target.value)} />
           <label>

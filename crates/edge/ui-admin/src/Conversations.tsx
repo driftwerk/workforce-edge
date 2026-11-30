@@ -73,6 +73,7 @@ export function Conversations({ nav }: { nav: import("./main").Nav }) {
   useEffect(() => {
     api
       .listAgents()
+      .then(api.servedAgents)
       .then((a) => {
         setAgents(a);
         // Don't clobber a deep-linked agent with the first in the list.

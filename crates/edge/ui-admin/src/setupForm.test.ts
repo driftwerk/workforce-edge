@@ -60,6 +60,8 @@ const agent: Agent = {
   allowed_emails: [],
   keycloak_issuer: "https://auth.acme.test/realms/acme",
   keycloak_audience: "widget",
+  public_provider: null,
+  problem: null,
   allowed_tools: ["acme.list_orders", "acme.item_transition"],
   branding: {},
   data_tables: false,
@@ -228,6 +230,18 @@ describe("step validation", () => {
       "Anyone can sign in with Google: list the email addresses the agent serves.",
     );
     expect(validateStep("oidc", { ...filled(), audience: "", emails: "" })).toBeNull();
+  });
+
+  it("holds a stored agent on a public issuer to the same rule without a fresh check", () => {
+    const google = prefill("anthropic", {
+      ...agent,
+      keycloak_issuer: "https://accounts.google.com",
+      public_provider: "Google",
+      problem: "allowed_emails must name at least one address",
+    });
+    expect(google.public_provider).toBe("Google");
+    expect(validateStep("oidc", google)).toBe("Anyone can sign in with Google: list the email addresses the agent serves.");
+    expect(validateStep("oidc", { ...google, emails: "me@acme.test" })).toBeNull();
   });
 
   it("needs a name that slugs and a persona", () => {

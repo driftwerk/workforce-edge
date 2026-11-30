@@ -449,6 +449,12 @@ export interface Agent {
   allowed_emails: string[];
   keycloak_issuer: string;
   keycloak_audience: string | null;
+  /** The provider, when anyone can sign up with the issuer: the agent
+   *  needs an audience and an email allowlist. */
+  public_provider: string | null;
+  /** Why the stored agent is not served, naming the field to fix; null
+   *  while it serves. */
+  problem: string | null;
   allowed_tools: string[];
   branding: Branding;
   data_tables: boolean;
@@ -484,6 +490,9 @@ export async function listAgents(): Promise<Agent[]> {
   if (!res.ok) throw new Error(`agents failed (${res.status})`);
   return (await res.json()).agents;
 }
+
+/** The agents that serve: what has conversations and lessons to browse. */
+export const servedAgents = (agents: Agent[]): Agent[] => agents.filter((a) => !a.problem);
 
 export interface AgentCreate {
   id: string;

@@ -11,6 +11,7 @@ export function Lessons() {
   useEffect(() => {
     api
       .listAgents()
+      .then(api.servedAgents)
       .then((a) => {
         setAgents(a);
         if (a[0]) setAgent(a[0].id);

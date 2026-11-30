@@ -417,6 +417,13 @@ impl SharedInfra {
         self
     }
 
+    /// Give the `default` tenant of the test infra `memory` as its store.
+    #[cfg(test)]
+    pub(crate) fn with_memory(mut self, memory: Arc<dyn MemoryStore>) -> Self {
+        self.memory = memory;
+        self
+    }
+
     /// Give the test infra a `[vellev]` node (a mock) under `api_key`, so
     /// tenants other than `default` get stores and the platform API can
     /// provision them. One attempt per call: a mock answers at once.

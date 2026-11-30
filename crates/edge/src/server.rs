@@ -3282,7 +3282,8 @@ struct SetupReport {
     llm_status: LlmStatus,
     /// Whether the settings API takes writes (a master key is set).
     editable: bool,
-    /// Mounted agents, and the first by id — the one the wizard resumes on.
+    /// The agents, served or not, and the first by id — the one the wizard
+    /// resumes on.
     agents: usize,
     agent: Option<String>,
     /// The plan's cap on `agents`; `None` when the plan leaves it unbounded.
@@ -3293,7 +3294,7 @@ struct SetupReport {
     oidc: bool,
     /// `/demo/{agent}` answers on this tenant, so the wizard can preview.
     demo: bool,
-    /// Every step is done.
+    /// Every step is done and an agent is served.
     complete: bool,
 }
 
@@ -3312,13 +3313,13 @@ async fn admin_setup(ServedTenant(tenant): ServedTenant) -> Response {
     let llm_key = stored
         .unwrap_or_else(|| StoredSettings::from_settings(&tenant.settings))
         .has_llm_key();
-    let hosts = tenant.all_hosts();
-    let agent = hosts
+    let agents = tenant.all_agents();
+    let agent = agents
         .iter()
-        .map(|h| h.agent().id.as_str())
+        .map(|a| a.id.as_str())
         .min()
         .map(str::to_string);
-    let any = |pred: fn(&EmbedSettings) -> bool| hosts.iter().any(|h| pred(&h.agent().embed));
+    let any = |pred: fn(&EmbedSettings) -> bool| agents.iter().any(|a| pred(&a.embed));
     let mcp = any(|e| e.mcp.is_some());
     let origins = any(|e| !e.allowed_origins.is_empty());
     let oidc = any(|e| !e.keycloak_issuer.trim().is_empty());
@@ -3326,14 +3327,14 @@ async fn admin_setup(ServedTenant(tenant): ServedTenant) -> Response {
         llm_key,
         llm_status: tenant.llm_status.current(),
         editable: tenant.settings_store.is_some(),
-        agents: hosts.len(),
+        agents: agents.len(),
         agent,
         agent_cap: tenant.plan_usage.plan().agents,
         mcp,
         origins,
         oidc,
         demo: tenant.demo.served_client_id().is_some(),
-        complete: llm_key && !hosts.is_empty() && mcp && origins && oidc,
+        complete: llm_key && tenant.host_count() > 0 && mcp && origins && oidc,
     })
     .into_response()
 }
@@ -3565,61 +3566,19 @@ async fn admin_operator_delete(
 /// `GET /admin/api/agents` — the editable agent config. Returns everything the
 /// edit form needs (incl. system_prompt + branding) but NEVER an MCP
 /// `discovery_credential`: a secret that must not reach the browser, shown
-/// only as `has_discovery_credential`. Guarded by `admin_guard`.
+/// only as `has_discovery_credential`. A stored agent that is not served
+/// is listed too, its `problem` saying what to fix. Guarded by `admin_guard`.
 async fn admin_agents(ServedTenant(tenant): ServedTenant) -> Response {
-    let mut agents: Vec<serde_json::Value> = tenant
-        .all_hosts()
+    let served = tenant.all_hosts();
+    let refused = tenant.refused_agents();
+    let mut agents: Vec<serde_json::Value> = served
         .iter()
-        .map(|h| {
-            let a = h.agent();
-            let servers: Vec<serde_json::Value> =
-                a.embed.mcp_server_specs().iter().map(server_view).collect();
-            let (mcp_settings, mcp_servers) = match servers.split_first() {
-                Some((primary, additional)) => (Some(primary.clone()), additional.to_vec()),
-                None => (None, Vec::new()),
-            };
-            serde_json::json!({
-                "id": a.id,
-                "display_name": a.display_name,
-                "identity": display_identity(a.as_ref()),
-                "model": a.model,
-                "welcome": a.welcome,
-                "playbooks": a.playbooks,
-                "auto_playbook": a.playbook,
-                "allowed_origins": a.embed.allowed_origins,
-                "allowed_emails": a.embed.allowed_emails,
-                "keycloak_issuer": a.embed.keycloak_issuer,
-                "keycloak_audience": a.embed.keycloak_audience,
-                "allowed_tools": a.embed.allowed_tools,
-                "branding": a.embed.branding,
-                "data_tables": a.embed.data_tables_enabled(),
-                "charts": a.embed.charts_enabled(),
-                "forms": a.embed.forms_enabled(),
-                "maps": a.embed.maps_enabled(),
-                "diagrams": a.embed.diagrams_enabled(),
-                "excalidraw_export": a.embed.excalidraw_export_enabled(),
-                "inline_images": a.embed.inline_images_enabled(),
-                "images": a.embed.images_enabled(),
-                "uploads": a.embed.uploads,
-                "upload_max_mb": a.embed.upload_max_mb,
-                "drawing": a.embed.drawing == Some(true),
-                "has_mcp": a.embed.mcp.is_some(),
-                "mcp_url": a.embed.mcp.as_ref().map(|m| m.url.clone()),
-                "has_discovery_credential": a
-                    .embed
-                    .mcp
-                    .as_ref()
-                    .is_some_and(McpSettings::has_discovery_credential),
-                "mcp_settings": mcp_settings,
-                "mcp_servers": mcp_servers,
-                "permissions": a.embed.permissions,
-                "tool_grants": a.embed.tool_grants,
-                "policy": a.embed.policy,
-                "image_hosts": a.embed.image_hosts,
-                "spill_skip_tools": a.embed.spill_skip_tools,
-                "passive_memory": a.embed.passive_memory_enabled(),
-            })
-        })
+        .map(|host| agent_view(host.agent(), None))
+        .chain(
+            refused
+                .iter()
+                .map(|refused| agent_view(&refused.agent, Some(&refused.problem))),
+        )
         .collect();
     agents.sort_by(|a, b| {
         a["id"]
@@ -3628,6 +3587,59 @@ async fn admin_agents(ServedTenant(tenant): ServedTenant) -> Response {
             .cmp(b["id"].as_str().unwrap_or(""))
     });
     axum::Json(serde_json::json!({ "agents": agents })).into_response()
+}
+
+/// One agent as the admin list shows it; `problem` is why it is not served.
+fn agent_view(a: &EdgeAgent, problem: Option<&str>) -> serde_json::Value {
+    let servers: Vec<serde_json::Value> =
+        a.embed.mcp_server_specs().iter().map(server_view).collect();
+    let (mcp_settings, mcp_servers) = match servers.split_first() {
+        Some((primary, additional)) => (Some(primary.clone()), additional.to_vec()),
+        None => (None, Vec::new()),
+    };
+    serde_json::json!({
+        "id": a.id,
+        "display_name": a.display_name,
+        "identity": display_identity(a),
+        "model": a.model,
+        "welcome": a.welcome,
+        "playbooks": a.playbooks,
+        "auto_playbook": a.playbook,
+        "allowed_origins": a.embed.allowed_origins,
+        "allowed_emails": a.embed.allowed_emails,
+        "keycloak_issuer": a.embed.keycloak_issuer,
+        "keycloak_audience": a.embed.keycloak_audience,
+        "public_provider": crate::agent::public_issuer(&a.embed.keycloak_issuer),
+        "problem": problem,
+        "allowed_tools": a.embed.allowed_tools,
+        "branding": a.embed.branding,
+        "data_tables": a.embed.data_tables_enabled(),
+        "charts": a.embed.charts_enabled(),
+        "forms": a.embed.forms_enabled(),
+        "maps": a.embed.maps_enabled(),
+        "diagrams": a.embed.diagrams_enabled(),
+        "excalidraw_export": a.embed.excalidraw_export_enabled(),
+        "inline_images": a.embed.inline_images_enabled(),
+        "images": a.embed.images_enabled(),
+        "uploads": a.embed.uploads,
+        "upload_max_mb": a.embed.upload_max_mb,
+        "drawing": a.embed.drawing == Some(true),
+        "has_mcp": a.embed.mcp.is_some(),
+        "mcp_url": a.embed.mcp.as_ref().map(|m| m.url.clone()),
+        "has_discovery_credential": a
+            .embed
+            .mcp
+            .as_ref()
+            .is_some_and(McpSettings::has_discovery_credential),
+        "mcp_settings": mcp_settings,
+        "mcp_servers": mcp_servers,
+        "permissions": a.embed.permissions,
+        "tool_grants": a.embed.tool_grants,
+        "policy": a.embed.policy,
+        "image_hosts": a.embed.image_hosts,
+        "spill_skip_tools": a.embed.spill_skip_tools,
+        "passive_memory": a.embed.passive_memory_enabled(),
+    })
 }
 
 /// One MCP server as the editor shows it, with its effective defaults and never
@@ -4188,12 +4200,12 @@ async fn admin_agent_update(
     if let Err(e) = tenant.ensure_config_writable() {
         return e.into_response();
     }
-    // Start from the live agent so unspecified fields (and the untouched MCP
-    // block) are preserved.
-    let Some(host) = tenant.host(&id) else {
+    // Start from the stored agent, served or refused, so unspecified fields
+    // (and the untouched MCP block) are preserved.
+    let Some(agent) = tenant.agent(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut agent = host.agent().as_ref().clone();
+    let mut agent = agent.as_ref().clone();
     let checks = EmbedChecks::for_edit(&body.0);
     apply_edit(&mut agent, body.0);
     if let Err(e) = validate_embed(&agent.embed, checks, tenant.outbound()) {
@@ -4462,11 +4474,7 @@ async fn admin_import_git(
         // an agent the repo replaces in place is not a new one. Checked under
         // the lock so a create racing the import cannot slip past it, and
         // before the first write so a refused import leaves nothing behind.
-        let mounted: HashSet<String> = tenant
-            .all_hosts()
-            .iter()
-            .map(|h| h.agent().id.clone())
-            .collect();
+        let mounted: HashSet<String> = tenant.all_agents().iter().map(|a| a.id.clone()).collect();
         let added = agents.iter().filter(|a| !mounted.contains(&a.id)).count();
         if let Err(message) = tenant.plan_usage.plan().admit_agents(mounted.len() + added) {
             tracing::info!(tenant = %tenant.id, repo, git_ref, agents = agents.len(), "git import refused: plan limit reached");
@@ -4634,7 +4642,7 @@ async fn admin_agent_create(
     let _guard = tenant.edit_lock.lock().await;
     // Reject a duplicate id (a live host or a stored row) — creating over an
     // existing agent would silently replace it.
-    if tenant.host(&c.id).is_some() || tenant.config_store.exists(&c.id).await.unwrap_or(false) {
+    if tenant.agent(&c.id).is_some() || tenant.config_store.exists(&c.id).await.unwrap_or(false) {
         return (
             StatusCode::CONFLICT,
             axum::Json(serde_json::json!({"error": format!("an agent '{}' already exists", c.id)})),
@@ -4645,7 +4653,7 @@ async fn admin_agent_create(
     if let Err(message) = tenant
         .plan_usage
         .plan()
-        .admit_agents(tenant.host_count() + 1)
+        .admit_agents(tenant.agent_count() + 1)
     {
         tracing::info!(tenant = %tenant.id, agent = %c.id, "agent create refused: plan limit reached");
         return agent_cap_response(message);
@@ -4729,10 +4737,10 @@ async fn admin_agent_delete(
         return e.into_response();
     }
     let _guard = tenant.edit_lock.lock().await;
-    if tenant.host(&id).is_none() {
+    if tenant.agent(&id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if tenant.host_count() <= 1 {
+    if tenant.agent_count() <= 1 {
         return (
             StatusCode::CONFLICT,
             axum::Json(serde_json::json!({"error": "can't remove the last agent — an install needs at least one"})),
@@ -4746,22 +4754,24 @@ async fn admin_agent_delete(
     // data, and an agent whose memory could not be erased is kept, untouched,
     // so the delete can be retried. Knowledge and lessons follow, best-effort.
     let scope = workforce_core::types::AgentId::new(&id);
-    if let Some(host) = tenant.host(&id) {
-        match crate::memory::forget_all_customer_memory(host.memory().as_ref(), &scope).await {
-            Ok(n) => tracing::info!(agent = %id, memories = n, "purged agent memory"),
-            Err(e) => {
-                tracing::error!(agent = %id, error = %format!("{e:#}"), "purging memory failed");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    axum::Json(serde_json::json!({"error": "could not erase what the agent remembers about its customers; the agent was kept, try again"})),
-                )
-                    .into_response();
-            }
+    let memory = tenant.host(&id).map_or_else(
+        || Arc::clone(tenant.memory()),
+        |host| Arc::clone(host.memory()),
+    );
+    match crate::memory::forget_all_customer_memory(memory.as_ref(), &scope).await {
+        Ok(n) => tracing::info!(agent = %id, memories = n, "purged agent memory"),
+        Err(e) => {
+            tracing::error!(agent = %id, error = %format!("{e:#}"), "purging memory failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({"error": "could not erase what the agent remembers about its customers; the agent was kept, try again"})),
+            )
+                .into_response();
         }
-        match crate::lessons::forget_all_lessons(host.memory().as_ref(), &scope).await {
-            Ok(n) => tracing::info!(agent = %id, lessons = n, "purged agent lessons"),
-            Err(e) => tracing::warn!(agent = %id, error = %e, "purging lessons failed"),
-        }
+    }
+    match crate::lessons::forget_all_lessons(memory.as_ref(), &scope).await {
+        Ok(n) => tracing::info!(agent = %id, lessons = n, "purged agent lessons"),
+        Err(e) => tracing::warn!(agent = %id, error = %e, "purging lessons failed"),
     }
     if let Ok(docs) = tenant.knowledge.list(&id).await {
         for d in docs {
@@ -4772,7 +4782,7 @@ async fn admin_agent_delete(
         tracing::error!(agent = %id, error = %e, "deleting agent config failed");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    tenant.remove_host(&id);
+    tenant.remove_agent(&id);
     tenant
         .audit
         .record(&operator.0 .0, "agent.delete", &id, "")
@@ -4883,13 +4893,10 @@ async fn admin_playbook_delete(
     // agent edit can't attach this playbook between the check and the removal.
     let _guard = tenant.edit_lock.lock().await;
     let referencing: Vec<String> = tenant
-        .all_hosts()
+        .all_agents()
         .iter()
-        .filter(|h| {
-            let a = h.agent();
-            a.playbook.as_deref() == Some(id.as_str()) || a.playbooks.contains(&id)
-        })
-        .map(|h| h.agent().id.clone())
+        .filter(|a| a.playbook.as_deref() == Some(id.as_str()) || a.playbooks.contains(&id))
+        .map(|a| a.id.clone())
         .collect();
     if !referencing.is_empty() {
         return (
@@ -5433,9 +5440,9 @@ async fn admin_customer_forget(
         plane.session_store(agent)
     };
     let hosted: Vec<String> = tenant
-        .all_hosts()
+        .all_agents()
         .iter()
-        .map(|host| host.agent().id.clone())
+        .map(|agent| agent.id.clone())
         .collect();
     let stores = crate::erasure::Stores {
         memory: plane.memory.as_ref(),
@@ -5498,7 +5505,7 @@ async fn admin_knowledge(
     ServedTenant(tenant): ServedTenant,
     Path(agent_id): Path<String>,
 ) -> Response {
-    if tenant.host(&agent_id).is_none() {
+    if tenant.agent(&agent_id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     match tenant.knowledge.list(&agent_id).await {
@@ -5527,7 +5534,7 @@ async fn admin_knowledge_put(
     if let Err(e) = tenant.ensure_config_writable() {
         return e.into_response();
     }
-    if tenant.host(&agent_id).is_none() {
+    if tenant.agent(&agent_id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     if doc_id.len() > 128 {
@@ -5623,7 +5630,7 @@ async fn admin_knowledge_delete(
     if let Err(e) = tenant.ensure_config_writable() {
         return e.into_response();
     }
-    if tenant.host(&agent_id).is_none() {
+    if tenant.agent(&agent_id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     let _guard = tenant.edit_lock.lock().await;
@@ -5695,7 +5702,7 @@ async fn admin_knowledge_upload(
     if let Err(e) = tenant.ensure_config_writable() {
         return e.into_response();
     }
-    if tenant.host(&agent_id).is_none() {
+    if tenant.agent(&agent_id).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     // NB: no lock is held across the multipart body read or extraction — a slow
@@ -5865,20 +5872,28 @@ async fn admin_revision_restore(
     let _guard = tenant.edit_lock.lock().await;
     let result: Result<(), Response> = match kind.as_str() {
         "agent" => match serde_json::from_str::<crate::agent::EdgeAgent>(&content) {
-            // Require a live host (real agents always have one). Revisions
-            // carry no credential: keep the running one when the snapshot
-            // names the same server, so a restore neither wipes the secret
-            // nor sends it to a server it was not set for.
-            Ok(mut agent) if agent.id == item => match tenant.host(&item) {
-                Some(h) => {
-                    agent.embed.adopt_credentials(&h.agent().embed);
-                    // We already hold edit_lock — use the lock-free inner or we
-                    // would deadlock re-taking the non-reentrant lock.
-                    tenant.apply_agent_edit_inner(agent).await.map_err(|e| {
-                        tracing::error!(error = %e, "restore agent failed");
-                        StatusCode::BAD_GATEWAY.into_response()
-                    })
-                }
+            // Require a stored agent, served or refused. Revisions carry no
+            // credential: keep the stored one when the snapshot names the
+            // same server, so a restore neither wipes the secret nor sends
+            // it to a server it was not set for. A snapshot from before the
+            // sign-in rule is refused as a save would be.
+            Ok(mut agent) if agent.id == item => match tenant.agent(&item) {
+                Some(current) => match agent.embed.check_sign_in() {
+                    Err(error) => Err((
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        axum::Json(serde_json::json!({ "error": error })),
+                    )
+                        .into_response()),
+                    Ok(()) => {
+                        agent.embed.adopt_credentials(&current.embed);
+                        // We already hold edit_lock — use the lock-free inner or we
+                        // would deadlock re-taking the non-reentrant lock.
+                        tenant.apply_agent_edit_inner(agent).await.map_err(|e| {
+                            tracing::error!(error = %e, "restore agent failed");
+                            StatusCode::BAD_GATEWAY.into_response()
+                        })
+                    }
+                },
                 None => Err(StatusCode::NOT_FOUND.into_response()),
             },
             _ => Err(StatusCode::UNPROCESSABLE_ENTITY.into_response()),
@@ -9994,7 +10009,7 @@ mod tenant_tests {
             commit("sha-4", SECRET_URL.into(), true).await;
             let err = format!("{:#}", runtime.resync_from_git().await.unwrap_err());
             assert!(
-                err.contains("rebuilding host acme-help on git sync")
+                err.contains("rebuilding hosts on git sync: building agent host acme-help")
                     && err.contains("mcp_servers[docs].url is not a URL"),
                 "{err}"
             );
@@ -10756,6 +10771,336 @@ mod tenant_tests {
                 serde_json::json!(["me@example.com"])
             );
             assert_eq!(agent["keycloak_audience"], "web-client");
+        })
+        .await;
+    }
+
+    /// The `default` tenant built from storage like a boot, over a migrated
+    /// database and an in-memory store, holding `support` on a company IdP
+    /// and `open` on Google with an audience but no email allowlist, plus
+    /// an operator session.
+    async fn refused_fixture(
+        pool: workforce_postgres::PostgresPool,
+    ) -> (Arc<EdgeState>, Arc<TenantRuntime>, String) {
+        use workforce_common::session_postgres::run_session_migrations;
+        use workforce_memory::in_memory::InMemoryStore;
+
+        use crate::analytics::run_edge_analytics_migrations;
+        use crate::tenant::{run_edge_migrations, TenantStore};
+
+        run_session_migrations(&pool).await.unwrap();
+        run_edge_analytics_migrations(&pool).await.unwrap();
+        run_edge_migrations(&pool).await.unwrap();
+        TenantStore::new(pool.clone())
+            .ensure_default()
+            .await
+            .unwrap();
+        let infra =
+            Arc::new(SharedInfra::for_tests_on(pool).with_memory(Arc::new(InMemoryStore::new())));
+        let cfg = edge_toml();
+        let agent = |id: &str, issuer: &str, audience: Option<&str>| EdgeAgent {
+            id: id.into(),
+            display_name: id.into(),
+            embed: crate::agent::EmbedSettings {
+                keycloak_issuer: issuer.into(),
+                keycloak_audience: audience.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let settings = TenantSettings {
+            seed_agents: vec![
+                agent("support", "https://idp.test", None),
+                agent("open", "https://accounts.google.com", Some("web-client")),
+            ],
+            ..TenantSettings::from_edge_toml(&cfg)
+        };
+        let runtime = TenantRuntime::build(settings, &infra)
+            .await
+            .expect("the tenant starts past an unbounded agent");
+        let token = runtime
+            .admin
+            .as_ref()
+            .unwrap()
+            .issue_session("ops@harbor.example")
+            .unwrap();
+        let cookie = format!("{}={token}", crate::admin::SESSION_COOKIE);
+        let state = EdgeState::for_tests(
+            TenantMode::Single(TenantId::default_tenant()),
+            vec![(Arc::clone(&runtime), vec![])],
+            infra,
+            cfg,
+            1,
+        );
+        (state, runtime, cookie)
+    }
+
+    /// A stored agent on Google without an email allowlist is not served
+    /// and says so in the log by agent and field, while the tenant serves
+    /// its other agent. The admin lists it with the problem; an edit or a
+    /// restore that leaves it open is a 422 naming the field, and an edit
+    /// that bounds it serves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unbounded_stored_agent_is_not_served_and_is_fixed_in_the_admin() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        let logs = captured_logs();
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let (state, runtime, cookie) = refused_fixture(pool).await;
+            assert!(runtime.host("support").is_some());
+            assert!(runtime.host("open").is_none());
+            let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+            assert!(
+                logs.lines().any(|line| line.contains("ERROR")
+                    && line.contains("agent=open")
+                    && line.contains("allowed_emails must name")),
+                "{logs}"
+            );
+
+            let (open, _) = listed_agent(&state, &cookie, "open").await;
+            assert!(
+                open["problem"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("allowed_emails")),
+                "{open}"
+            );
+            assert_eq!(open["public_provider"], "Google");
+            let (support, _) = listed_agent(&state, &cookie, "support").await;
+            assert_eq!(support["problem"], Value::Null);
+            assert_eq!(support["public_provider"], Value::Null);
+            let (_, body) = send(
+                &state,
+                request(Method::GET, "/admin/api/setup", &cookie, None),
+            )
+            .await;
+            assert_eq!(json(&body)["agents"], 2);
+
+            let open_agent = runtime.agent("open").unwrap();
+            runtime
+                .revisions
+                .record(
+                    "agent",
+                    "open",
+                    &serde_json::to_string(open_agent.as_ref()).unwrap(),
+                    "ops@harbor.example",
+                )
+                .await;
+            let edit = |body: Value| {
+                send(
+                    &state,
+                    request(Method::PUT, "/admin/api/agents/open", &cookie, Some(body)),
+                )
+            };
+            let (status, body) = edit(serde_json::json!({"welcome": "hi"})).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(json(&body)["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("allowed_emails")));
+            assert!(runtime.host("open").is_none(), "still not served");
+
+            let (status, body) =
+                edit(serde_json::json!({"allowed_emails": ["me@example.com"]})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(runtime.host("open").is_some(), "bounded, it serves");
+            assert!(runtime.refused_agents().is_empty());
+            let (open, _) = listed_agent(&state, &cookie, "open").await;
+            assert_eq!(open["problem"], Value::Null);
+
+            let (status, body) = send(
+                &state,
+                request(
+                    Method::POST,
+                    "/admin/api/revisions/agent/open/1/restore",
+                    &cookie,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(json(&body)["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("allowed_emails")));
+            assert_eq!(
+                runtime.host("open").unwrap().agent().embed.allowed_emails,
+                ["me@example.com"],
+                "the served agent is kept"
+            );
+        })
+        .await;
+    }
+
+    /// A stored agent that is not served can be deleted, and counts as one
+    /// of the tenant's agents until it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unbounded_stored_agent_is_deleted_like_any_other() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let (state, runtime, cookie) = refused_fixture(pool).await;
+            assert_eq!(runtime.agent_count(), 2);
+            let (status, body) = send(
+                &state,
+                request(Method::DELETE, "/admin/api/agents/open", &cookie, None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!runtime.config_store.exists("open").await.unwrap());
+            assert!(runtime.agent("open").is_none());
+            assert_eq!(runtime.agent_count(), 1);
+            let (status, _) = send(
+                &state,
+                request(Method::DELETE, "/admin/api/agents/support", &cookie, None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "the last agent stays");
+        })
+        .await;
+    }
+
+    /// A git import with an agent on Google and no email allowlist is a 422
+    /// naming the agent and field, and nothing is written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_git_import_of_an_unbounded_google_agent_is_refused_whole() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        use workforce_postgres::test_support::with_test_pool;
+
+        const REPO: &[(&str, &str)] = &[
+            (
+                "agents/assist/agent.toml",
+                "id = \"assist\"\ndisplay_name = \"Assist\"\nsystem_prompt = \"You help.\"\n\
+                 [embed]\nkeycloak_issuer = \"https://kc.acme.test/realms/staff\"\n",
+            ),
+            (
+                "agents/open/agent.toml",
+                "id = \"open\"\ndisplay_name = \"Open\"\nsystem_prompt = \"You help.\"\n\
+                 [embed]\nkeycloak_issuer = \"https://accounts.google.com\"\n\
+                 keycloak_audience = \"web-client\"\n",
+            ),
+        ];
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            let github =
+                crate::git_config::tests::mock_github("acme/edge-config", "main", REPO).await;
+            let (state, runtime, cookie) = agent_fixture(pool, Some(&github.uri())).await;
+            let (status, body) = send(
+                &state,
+                request(
+                    Method::POST,
+                    "/admin/api/import/git",
+                    &cookie,
+                    Some(serde_json::json!({"repo": "acme/edge-config", "token": "ghp_x"})),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(
+                json(&body)["error"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("agent open: allowed_emails")),
+                "{body}"
+            );
+            assert!(runtime.config_store.load_all().await.unwrap().is_empty());
+        })
+        .await;
+    }
+
+    /// On a git-managed tenant an agent on Google without an email
+    /// allowlist is not served, at boot and on every sync, while the
+    /// repo's other agent serves and each sync applies; the commit that
+    /// bounds it serves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_git_managed_tenant_starts_and_syncs_past_an_unbounded_agent() {
+        use workforce_common::session_postgres::{run_session_migrations, PostgresSessionStore};
+        use workforce_postgres::test_support::with_test_pool;
+
+        use crate::analytics::run_edge_analytics_migrations;
+        use crate::git_config::tests::serve_commit;
+        use crate::tenant::{run_edge_migrations, TenantStore};
+
+        const REPO: &str = "acme/edge-config";
+        const STAFF: &str =
+            "id = \"staff\"\ndisplay_name = \"Staff\"\nsystem_prompt = \"You help.\"\n\
+                             [embed]\nkeycloak_issuer = \"https://kc.acme.test/realms/staff\"\n";
+        let open = |emails: &str| {
+            format!(
+                "id = \"open\"\ndisplay_name = \"Open\"\nsystem_prompt = \"You help.\"\n\
+                 [embed]\nkeycloak_issuer = \"https://accounts.google.com\"\n\
+                 keycloak_audience = \"web-client\"\nallowed_emails = [{emails}]\n"
+            )
+        };
+        with_test_pool(PostgresSessionStore::build_pool, |pool| async move {
+            run_session_migrations(&pool).await.unwrap();
+            run_edge_analytics_migrations(&pool).await.unwrap();
+            run_edge_migrations(&pool).await.unwrap();
+            TenantStore::new(pool.clone())
+                .ensure_default()
+                .await
+                .unwrap();
+            let github = wiremock::MockServer::start().await;
+            let commit = |sha: &'static str, emails: &'static str| {
+                let github = &github;
+                let open = open(emails);
+                async move {
+                    github.reset().await;
+                    serve_commit(
+                        github,
+                        REPO,
+                        "main",
+                        sha,
+                        &[
+                            ("agents/staff/agent.toml", STAFF),
+                            ("agents/open/agent.toml", &open),
+                        ],
+                    )
+                    .await;
+                }
+            };
+            let settings = TenantSettings {
+                git_config: Some(crate::config::GitConfig {
+                    repo: REPO.into(),
+                    git_ref: "main".into(),
+                    token: "ghp_x".into(),
+                    poll_secs: 0,
+                }),
+                outbound: OutboundPolicy::Private,
+                ..TenantSettings::from_edge_toml(&edge_toml())
+            };
+            let infra = SharedInfra::for_tests_on(pool).with_github_api(&github.uri());
+            let refused = |runtime: &TenantRuntime| {
+                runtime
+                    .refused_agents()
+                    .iter()
+                    .map(|r| format!("{}: {}", r.agent.id, r.problem))
+                    .collect::<Vec<_>>()
+            };
+
+            commit("sha-1", "").await;
+            let runtime = TenantRuntime::build(settings, &infra)
+                .await
+                .expect("the tenant starts");
+            assert!(runtime.host("staff").is_some());
+            assert!(runtime.host("open").is_none());
+            assert!(
+                matches!(refused(&runtime).as_slice(), [one] if one.starts_with("open: allowed_emails")),
+                "{:?}",
+                refused(&runtime)
+            );
+
+            commit("sha-2", "\"me@example.com\"").await;
+            assert!(runtime.resync_from_git().await.unwrap().changed);
+            assert!(runtime.host("open").is_some(), "bounded, it serves");
+            assert!(refused(&runtime).is_empty());
+
+            commit("sha-3", "").await;
+            assert!(runtime.resync_from_git().await.unwrap().changed);
+            assert!(runtime.host("staff").is_some());
+            assert!(runtime.host("open").is_none(), "open again, it stops");
+            assert!(
+                matches!(refused(&runtime).as_slice(), [one] if one.starts_with("open: allowed_emails")),
+                "{:?}",
+                refused(&runtime)
+            );
         })
         .await;
     }
