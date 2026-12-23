@@ -148,7 +148,7 @@ def end_of_life(report, lookup=None, today=None):
         info = lookup(product, release)
         checked.append(f"{product} {release}")
         eol = info.get("eolFrom")
-        if eol is None and "isEol" not in info:
+        if eol is None and info.get("isEol") is None:
             raise RuntimeError(f"endoflife.date's record of {product} {release} doesn't say whether it is supported")
         if eol is None and not info.get("isEol"):
             continue

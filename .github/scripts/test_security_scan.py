@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest import mock
@@ -75,8 +76,9 @@ class EndOfLife(unittest.TestCase):
         self.assertEqual(self.check({"eolFrom": (TODAY + datetime.timedelta(days=92)).isoformat()})[1], [])
 
     def test_a_record_that_does_not_say_raises(self):
-        with self.assertRaises(RuntimeError):
-            self.check({})
+        for record in ({}, {"eolFrom": None, "isEol": None}):
+            with self.assertRaises(RuntimeError):
+                self.check(record)
 
     def test_unreadable_date_raises(self):
         with self.assertRaises(RuntimeError):
@@ -123,6 +125,30 @@ class ScanImage(unittest.TestCase):
     def test_unknown_os_is_an_error(self):
         result = scan.scan_image("img", run=lambda *a, **k: report(family="wolfi", name="1"))
         self.assertIn("wolfi", result["error"])
+
+
+class Main(unittest.TestCase):
+    def test_a_failed_lookup_fails_the_scan_and_reports_the_vulns(self):
+        result = {"target": "img", "vulns": [finding("H", "HIGH")], "eol": [], "checked": [], "error": "no answer"}
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "report.md")
+            with mock.patch.object(scan, "scan_image", return_value=result), \
+                    mock.patch.object(sys, "argv", ["security_scan.py", "--image", "img", "--report", out]), \
+                    mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as exit:
+                scan.main()
+            with open(out, encoding="utf-8") as f:
+                text = f.read()
+        self.assertEqual(exit.exception.code, 1)
+        self.assertIn("- 1 HIGH", text)
+        self.assertIn("no answer", text)
+
+
+class Trivy(unittest.TestCase):
+    def test_an_image_scan_lists_its_packages_for_the_end_of_life_check(self):
+        with mock.patch.object(scan, "run_json", return_value=report()) as run, mock.patch.object(scan.os, "makedirs"), \
+                mock.patch.object(scan, "eol_release", return_value=NOT_EOL):
+            scan.scan_image("img")
+        self.assertIn("--list-all-pkgs", run.call_args[0][0])
 
 
 def finding(id, severity, fixed=""):
