@@ -48,6 +48,18 @@ jobs:
           case "$RANGE" in 0000000000000000000000000000000000000000..*) RANGE=${RANGE#*..} ;; esac
           "$RUNNER_TEMP/gitleaks" git --no-banner --redact --config .gitleaks.toml --log-opts="$RANGE" .
 
+  # The security scan's own tests: what it checks, and what counts as action.
+  scripts:
+    name: Security scan tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - run: python3 -I .github/scripts/test_security_scan.py -v
+
   ui:
     name: UIs
     runs-on: ubuntu-latest
@@ -107,7 +119,7 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
-    needs: [secrets, ui, rust]
+    needs: [secrets, scripts, ui, rust]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
