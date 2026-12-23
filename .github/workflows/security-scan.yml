@@ -1,6 +1,6 @@
 name: Security scan
 
-# Daily: known vulnerabilities (Trivy) and end-of-life software (xeol) in the
+# Daily: known vulnerabilities (Trivy) and end-of-life software (endoflife.date) in the
 # released hub image and in the repository's dependency lockfiles. Findings
 # land in one GitHub issue, closed again once a scan comes back clean.
 
