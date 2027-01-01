@@ -14,17 +14,17 @@ repository = "https://github.com/driftwerk/workforce-edge"
 [workspace.dependencies]
 # Core crates from the public Workforce repository, pinned to one revision.
 # To build against a local core checkout, see `.cargo/config.toml`.
-workforce-agent = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-build-support = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-common = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-core = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-crypto = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-lessons = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-mcp-client = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-memory = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-playbook = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-policy = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
-workforce-postgres = { git = "https://github.com/driftwerk/workforce", rev = "fcbd35b82fb658949884919531dc3e76ed58fa24" }
+workforce-agent = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-build-support = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-common = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-core = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-crypto = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-lessons = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-mcp-client = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-memory = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-playbook = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-policy = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
+workforce-postgres = { git = "https://github.com/driftwerk/workforce", rev = "e10568de0bc54984aeddd5028e3d53a9b1a429e3" }
 
 argon2 = "0.5"
 async-trait = "0.1.85"
