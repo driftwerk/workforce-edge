@@ -2276,6 +2276,101 @@ pub(crate) mod tests {
         }
     }
 
+    /// A server whose errors repeat the caller's bearer: the words around it
+    /// are kept for the operator, and the bearer is in no log, reply or debug
+    /// output, whether the server was listing its tools or calling one.
+    #[tokio::test]
+    async fn a_servers_error_is_logged_without_the_callers_token() {
+        const TOKEN: &str = "made-up~customer~0001";
+        let refuse = |rpc: &'static str| {
+            Mock::given(method("POST"))
+                .and(BodyRpc(rpc))
+                .respond_with(move |req: &Request| {
+                    let bearer = req.headers["authorization"].to_str().unwrap();
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id(req),
+                            "error": {
+                                "code": -32000,
+                                "message": format!("made-up {rpc} refusal of {bearer}"),
+                            },
+                        }))
+                })
+        };
+        let logs = crate::server::tenant_tests::captured_logs();
+        let primary = MockServer::start().await;
+        refuse("tools/call").mount(&primary).await;
+        mount_handshake(&primary).await;
+        Mock::given(method("POST"))
+            .and(BodyRpc("tools/list"))
+            .respond_with(|req: &Request| {
+                json_rpc(
+                    rpc_id(req),
+                    serde_json::json!({"tools": [tool_json("harbor.list_orders")]}),
+                )
+            })
+            .mount(&primary)
+            .await;
+        let crm = MockServer::start().await;
+        mount_handshake(&crm).await;
+        refuse("tools/list").mount(&crm).await;
+
+        let catalogue = build(&with_crm(&primary, &crm, true)).await.unwrap();
+        let registry = catalogue
+            .registry_for(&TokenCell::new(TOKEN))
+            .await
+            .unwrap();
+        assert!(!registry.has("crm.find"));
+        let reply = registry
+            .get("harbor.list_orders")
+            .unwrap()
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!reply.success);
+        assert_eq!(
+            reply.error.as_deref(),
+            Some("the tool call did not succeed")
+        );
+
+        let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        for rpc in ["tools/list", "tools/call"] {
+            assert!(
+                logs.contains(&format!("made-up {rpc} refusal of Bearer")),
+                "the {rpc} error's own words are logged"
+            );
+        }
+        assert!(!logs.contains(TOKEN));
+        let debug = format!("{reply:?} {:?}", catalogue.servers());
+        assert!(!debug.contains(TOKEN), "{debug}");
+    }
+
+    /// Testing a server in the admin reports its error without the credential.
+    #[tokio::test]
+    async fn a_survey_reports_a_servers_error_without_the_credential() {
+        const CREDENTIAL: &str = "made-up~discovery~0001";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|req: &Request| {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id(req),
+                        "error": {"code": -32000, "message": format!("{CREDENTIAL} has expired")},
+                    }))
+            })
+            .mount(&server)
+            .await;
+        let err = survey(&server.uri(), Some(CREDENTIAL), OutboundPolicy::Private)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("has expired"), "{err}");
+        assert!(!format!("{err} {err:?}").contains(CREDENTIAL), "{err:?}");
+    }
+
     /// A server advertising a built-in's name — exactly, or as its underscore
     /// twin — never reaches the registry, even when the allowlist admits it.
     #[tokio::test]
