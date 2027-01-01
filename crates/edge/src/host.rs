@@ -4770,6 +4770,54 @@ prompt = "Confirm."
         assert_eq!(names, ["docs.search", "harbor.list_orders"]);
     }
 
+    /// A server that lists its tools for each caller keeps its write tiers: a
+    /// tool it lists to everyone still reaches only a caller who unlocked it.
+    #[tokio::test]
+    async fn ungranted_tools_are_withheld_when_a_server_lists_per_caller() {
+        use crate::agent::{GrantSource, McpServerSettings, ToolGrant};
+        let primary = crate::mcp::tests::mock_mcp(&["harbor.list_orders"]).await;
+        let docs = crate::mcp::tests::mock_mcp(&["docs.search", "docs.edit_page"]).await;
+        let connection = |url: String, tools_per_caller| McpSettings {
+            url,
+            tools_per_caller,
+            ..Default::default()
+        };
+        let embed = EmbedSettings {
+            mcp: Some(connection(primary.uri(), false)),
+            allowed_tools: vec!["harbor.list_orders".into()],
+            mcp_servers: vec![McpServerSettings {
+                id: "docs".into(),
+                connection: connection(docs.uri(), true),
+                allowed_tools: vec!["docs.search".into()],
+                tool_grants: vec![ToolGrant {
+                    source: GrantSource::KeycloakRole,
+                    requires: "editor".into(),
+                    tools: vec!["docs.edit_page".into()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let catalogue = McpCatalogue::build(
+            AgentScope::new("acme", "acme-help"),
+            &embed,
+            OutboundPolicy::Private,
+            None,
+        )
+        .await
+        .unwrap();
+        for (token, editor) in [("jwt-of-alice", true), ("jwt-of-bob", false)] {
+            let tools = catalogue
+                .registry_for(&TokenCell::new(token))
+                .await
+                .unwrap();
+            assert!(tools.has("docs.edit_page"), "listed to {token}");
+            withhold_ungranted_tools(&tools, &embed, |_| editor);
+            assert_eq!(tools.has("docs.edit_page"), editor, "{token}");
+            assert!(tools.has("docs.search") && tools.has("harbor.list_orders"));
+        }
+    }
+
     /// A `backend_permissions` grant that exists only on an additional server
     /// still fetches the user's permissions, and the tool it unlocks survives
     /// narrowing for a user who holds the permission.
