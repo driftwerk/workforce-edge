@@ -15,8 +15,9 @@
 //! startup if a service `discovery_credential` is configured (awaited for a
 //! required server, in the background for any other), otherwise lazily on the
 //! first customer turn using that customer's own token (for MCP servers that
-//! accept any valid user token). Install-agnostic — nothing here is specific
-//! to any one deployment.
+//! accept any valid user token). A server marked `tools_per_caller` is the
+//! exception: every turn lists its tools with that turn's token and nothing is
+//! cached. Install-agnostic — nothing here is specific to any one deployment.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -272,7 +273,8 @@ impl AuthProvider for SharedBearer {
 /// discovered once and cached — eagerly at startup when a `discovery_credential`
 /// is configured, otherwise lazily on the first customer turn with that
 /// customer's token. Per-turn tools are built from the cache, each bound to a
-/// single customer's token.
+/// single customer's token. With `tools_per_caller` every turn lists the tools
+/// itself and the cache stays empty.
 #[derive(Clone)]
 pub struct McpToolset {
     /// The tenant and agent this server serves, for its metrics.
@@ -285,8 +287,12 @@ pub struct McpToolset {
     policy: OutboundPolicy,
     http: Arc<reqwest::Client>,
     /// Optional service credential for eager startup discovery. When absent, the
-    /// tools are discovered lazily with the first customer's own token.
+    /// tools are discovered lazily with the first customer's own token. Always
+    /// absent with `tools_per_caller`.
     discovery_credential: Option<String>,
+    /// Whether the tool list depends on the caller, so one customer's list is
+    /// never served to another.
+    tools_per_caller: bool,
     auth: McpAuth,
     /// The audience this server's exchanged token is minted for: its own, else
     /// the install's. Servers with the same one share a turn's exchange.
@@ -349,6 +355,7 @@ impl std::fmt::Debug for McpToolset {
             .field("tool_prefix", &self.tool_prefix)
             .field("catalogue", &self.catalogue)
             .field("required", &self.required)
+            .field("tools_per_caller", &self.tools_per_caller)
             .finish_non_exhaustive()
     }
 }
@@ -378,7 +385,12 @@ impl McpToolset {
                 policy,
                 Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS),
             )),
-            discovery_credential: spec.connection.discovery_credential.clone(),
+            discovery_credential: spec
+                .connection
+                .discovery_credential
+                .clone()
+                .filter(|_| !spec.connection.tools_per_caller),
+            tools_per_caller: spec.connection.tools_per_caller,
             auth: spec.connection.auth,
             audience: spec
                 .connection
@@ -519,7 +531,7 @@ impl McpToolset {
     }
 
     /// Names of the served tools — best-effort snapshot for logging (empty
-    /// before the first discovery).
+    /// before the first discovery, and always with `tools_per_caller`).
     pub fn tool_names(&self) -> Vec<String> {
         self.defs
             .try_read()
@@ -609,6 +621,7 @@ impl McpToolset {
             policy: OutboundPolicy::Private,
             http: Arc::new(reqwest::Client::new()),
             discovery_credential: None,
+            tools_per_caller: false,
             auth: McpAuth::Exchanged,
             audience: None,
             tool_prefix: None,
@@ -625,16 +638,42 @@ impl McpToolset {
     /// customer** — their token rides the client's auth provider into
     /// execution. A fresh client negotiates its own MCP session, keeping one
     /// customer's calls off another's session. Discovers the tool list lazily on
-    /// the first turn when no startup credential was configured.
+    /// the first turn when no startup credential was configured, and on every
+    /// turn with `tools_per_caller`.
     async fn tools_for(&self, auth: Arc<dyn AuthProvider>) -> Result<Vec<Arc<dyn Tool>>> {
         let client = self.client_for(auth)?;
+        let tools = if self.tools_per_caller {
+            Arc::new(
+                self.timed_discovery(DiscoveryPhase::Lazy, self.discover_on(&client))
+                    .await?,
+            )
+        } else {
+            self.shared_tools(&client).await?
+        };
+        Ok(tools
+            .iter()
+            .map(|tool| {
+                Arc::new(EdgeMcpTool {
+                    client: Arc::clone(&client),
+                    scope: self.scope.clone(),
+                    server: Arc::clone(&self.id),
+                    name: tool.name.clone(),
+                    def: tool.def.clone(),
+                }) as Arc<dyn Tool>
+            })
+            .collect())
+    }
+
+    /// The list every customer shares, listed on `client` when there is none
+    /// yet or it is older than [`MCP_DEFS_TTL`]. Leaves `client` initialized.
+    async fn shared_tools(&self, client: &McpClient) -> Result<Arc<Vec<ServedTool>>> {
         // Snapshot the cache into an owned value so the read guard is released
         // here. Matching on `self.defs.read().await.clone()` directly would keep
         // the guard alive for the whole match, and the write arms'
         // `self.defs.write().await` would then deadlock waiting on a reader held
         // by this same task.
         let cached = self.defs.read().await.clone();
-        let tools = match cached {
+        Ok(match cached {
             Some(cached) if cached.at.elapsed() < MCP_DEFS_TTL => {
                 metrics::tools_cache(&self.scope, &self.id, CacheResult::Hit);
                 deadline("initialize", self.handshake_timeout, client.initialize()).await?;
@@ -647,7 +686,7 @@ impl McpToolset {
                 metrics::tools_cache(&self.scope, &self.id, CacheResult::Stale);
                 deadline("initialize", self.handshake_timeout, client.initialize()).await?;
                 match self
-                    .timed_discovery(DiscoveryPhase::Refresh, self.list_allowlisted(&client))
+                    .timed_discovery(DiscoveryPhase::Refresh, self.list_allowlisted(client))
                     .await
                 {
                     Ok(fresh) => {
@@ -673,25 +712,13 @@ impl McpToolset {
             None => {
                 metrics::tools_cache(&self.scope, &self.id, CacheResult::Miss);
                 let fetched = Arc::new(
-                    self.timed_discovery(DiscoveryPhase::Lazy, self.discover_on(&client))
+                    self.timed_discovery(DiscoveryPhase::Lazy, self.discover_on(client))
                         .await?,
                 );
                 *self.defs.write().await = Some(CachedDefs::now(Arc::clone(&fetched)));
                 fetched
             }
-        };
-        Ok(tools
-            .iter()
-            .map(|tool| {
-                Arc::new(EdgeMcpTool {
-                    client: Arc::clone(&client),
-                    scope: self.scope.clone(),
-                    server: Arc::clone(&self.id),
-                    name: tool.name.clone(),
-                    def: tool.def.clone(),
-                }) as Arc<dyn Tool>
-            })
-            .collect())
+        })
     }
 }
 
@@ -2074,6 +2101,179 @@ pub(crate) mod tests {
             .filter(|v| v["method"] == "tools/call")
             .filter_map(|v| v["params"]["name"].as_str().map(str::to_string))
             .collect()
+    }
+
+    const CRM_TOOLS: [&str; 3] = ["crm.find", "crm.approve", "crm.purge"];
+
+    /// A server that lists `crm.find` to everyone, and the other crm tools only
+    /// to `jwt-of-alice` and `crm-service-key`. It fails `tools/list` for the
+    /// bearer in `refused`.
+    async fn per_caller_mcp(refused: &Arc<std::sync::Mutex<&'static str>>) -> MockServer {
+        let server = MockServer::start().await;
+        mount_handshake(&server).await;
+        let refused = Arc::clone(refused);
+        Mock::given(method("POST"))
+            .and(BodyRpc("tools/list"))
+            .respond_with(move |req: &Request| {
+                let bearer = req
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .unwrap_or_default();
+                if bearer == *refused.lock().unwrap() {
+                    return ResponseTemplate::new(500);
+                }
+                let listed = if ["jwt-of-alice", "crm-service-key"].contains(&bearer) {
+                    CRM_TOOLS.len()
+                } else {
+                    1
+                };
+                let tools: Vec<serde_json::Value> = CRM_TOOLS
+                    .iter()
+                    .take(listed)
+                    .map(|t| tool_json(t))
+                    .collect();
+                json_rpc(rpc_id(req), serde_json::json!({ "tools": tools }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A healthy primary, plus `crm` as an optional server whose allowlist
+    /// leaves out `crm.purge`.
+    fn with_crm(primary: &MockServer, crm: &MockServer, tools_per_caller: bool) -> EmbedSettings {
+        let mut settings = embed(&primary.uri(), None);
+        settings.allowed_tools = vec!["harbor.*".into()];
+        let mut server = extra("crm", &crm.uri(), None, &["crm.find", "crm.approve"]);
+        server.connection.tools_per_caller = tools_per_caller;
+        settings.mcp_servers = vec![server];
+        settings
+    }
+
+    /// The crm tools one turn of the customer holding `token` is offered.
+    async fn crm_tools(catalogue: &McpCatalogue, token: &str) -> Vec<&'static str> {
+        let registry = catalogue
+            .registry_for(&TokenCell::new(token))
+            .await
+            .unwrap();
+        assert!(registry.has("harbor.list_orders"));
+        CRM_TOOLS
+            .into_iter()
+            .filter(|tool| registry.has(tool))
+            .collect()
+    }
+
+    /// Whoever asks first, each customer is offered what the server lists for
+    /// them, less what the allowlist leaves out.
+    #[tokio::test]
+    async fn a_per_caller_list_is_never_served_to_another_customer() {
+        let primary = mock_mcp(&["harbor.list_orders"]).await;
+        for order in [
+            ["jwt-of-alice", "jwt-of-bob"],
+            ["jwt-of-bob", "jwt-of-alice"],
+        ] {
+            let crm = per_caller_mcp(&Arc::default()).await;
+            let catalogue = build(&with_crm(&primary, &crm, true)).await.unwrap();
+            for token in order.into_iter().chain(order) {
+                let expected: &[&str] = match token {
+                    "jwt-of-alice" => &["crm.find", "crm.approve"],
+                    _ => &["crm.find"],
+                };
+                assert_eq!(crm_tools(&catalogue, token).await, expected, "{order:?}");
+            }
+            assert!(catalogue.servers()[1].defs.read().await.is_none());
+        }
+    }
+
+    /// A customer whose listing fails goes without the server's tools, or
+    /// without the turn when it is required, rather than getting another's.
+    #[tokio::test]
+    async fn a_failed_per_caller_listing_never_falls_back_to_another_customers() {
+        let primary = mock_mcp(&["harbor.list_orders"]).await;
+        let refused = Arc::default();
+        let crm = per_caller_mcp(&refused).await;
+        let mut settings = with_crm(&primary, &crm, true);
+        let catalogue = build(&settings).await.unwrap();
+        settings.mcp_servers[0].connection.required = Some(true);
+        let required = build(&settings).await.unwrap();
+
+        assert_eq!(crm_tools(&catalogue, "jwt-of-bob").await, ["crm.find"]);
+        for catalogue in [&catalogue, &required] {
+            assert_eq!(
+                crm_tools(catalogue, "jwt-of-alice").await,
+                ["crm.find", "crm.approve"]
+            );
+        }
+        *refused.lock().unwrap() = "jwt-of-bob";
+        assert!(crm_tools(&catalogue, "jwt-of-bob").await.is_empty());
+        let err = required
+            .registry_for(&TokenCell::new("jwt-of-bob"))
+            .await
+            .err()
+            .expect("the turn fails");
+        assert!(err.to_string().contains("required MCP server crm"), "{err}");
+        assert_eq!(
+            crm_tools(&catalogue, "jwt-of-alice").await,
+            ["crm.find", "crm.approve"],
+            "a listing the server refuses one customer costs another nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_per_caller_server_is_never_listed_with_the_discovery_credential() {
+        let primary = mock_mcp(&["harbor.list_orders"]).await;
+        for required in [false, true] {
+            let crm = per_caller_mcp(&Arc::default()).await;
+            let mut settings = with_crm(&primary, &crm, true);
+            let connection = &mut settings.mcp_servers[0].connection;
+            connection.discovery_credential = Some("crm-service-key".into());
+            connection.required = Some(required);
+            let catalogue = build(&settings).await.unwrap();
+            catalogue.settled().await;
+            assert_eq!(requests(&crm).await, 0, "nothing is listed at startup");
+            assert_eq!(crm_tools(&catalogue, "jwt-of-bob").await, ["crm.find"]);
+            assert!(bearers(&crm).await.iter().all(|b| b == "Bearer jwt-of-bob"));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_setting_customers_share_one_list_request() {
+        let primary = mock_mcp(&["harbor.list_orders"]).await;
+        let crm = per_caller_mcp(&Arc::default()).await;
+        let catalogue = build(&with_crm(&primary, &crm, false)).await.unwrap();
+        for token in ["jwt-of-bob", "jwt-of-alice"] {
+            assert_eq!(crm_tools(&catalogue, token).await, ["crm.find"]);
+        }
+        assert_eq!(rpc_count(&crm, "tools/list").await, 1);
+    }
+
+    /// Neither the logs of a listing that works and one that fails, nor any
+    /// debug output, hold a customer's token or the discovery credential.
+    #[tokio::test]
+    async fn a_per_caller_listing_never_prints_a_token() {
+        let logs = crate::server::tenant_tests::captured_logs();
+        let primary = mock_mcp(&["harbor.list_orders"]).await;
+        let refused = Arc::new(std::sync::Mutex::new("jwt-of-bob"));
+        let crm = per_caller_mcp(&refused).await;
+        let mut settings = with_crm(&primary, &crm, true);
+        settings.mcp_servers[0].connection.discovery_credential = Some("crm-service-key".into());
+        let catalogue = build(&settings).await.unwrap();
+        assert_eq!(
+            crm_tools(&catalogue, "jwt-of-alice").await,
+            ["crm.find", "crm.approve"]
+        );
+        assert!(crm_tools(&catalogue, "jwt-of-bob").await.is_empty());
+
+        let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+        assert!(logs.contains("MCP server unavailable"), "{logs}");
+        let debug = format!("{settings:?} {:?}", catalogue.servers());
+        assert!(debug.contains("tools_per_caller: true"), "{debug}");
+        for secret in ["jwt-of-alice", "jwt-of-bob", "crm-service-key"] {
+            assert!(!logs.contains(secret), "{secret} in {logs}");
+            assert!(!debug.contains(secret), "{secret} in {debug}");
+        }
     }
 
     /// A server advertising a built-in's name — exactly, or as its underscore

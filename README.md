@@ -56,7 +56,9 @@ resolved when it is reached, so a DNS failure is an outage, not a config
 fault. The startup discovery of a server that is not `required` runs in the
 background, so it never holds boot or an admin save. Give each server its own
 token-exchange `audience`, so a token minted for one server is not accepted by
-another. `config/edge.example.toml` describes every key. `edge.toml` seeds agents on first boot only, so an
+another. A server that lists different tools for different customers needs
+`tools_per_caller = true`; otherwise every customer shares one list for five
+minutes. `config/edge.example.toml` describes every key. `edge.toml` seeds agents on first boot only, so an
 existing install adds servers through the admin UI, the admin API or its git
 config.
 

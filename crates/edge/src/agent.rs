@@ -728,6 +728,11 @@ pub struct McpSettings {
     /// [`DEFAULT_UNAVAILABLE_SKIP_SECS`]; `0` ⇒ never skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_skip_secs: Option<u64>,
+    /// Whether this server lists different tools for different callers. Each
+    /// turn then lists them with its own caller's token and no list is shared
+    /// or kept, so `discovery_credential` is not used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools_per_caller: bool,
 }
 
 impl McpSettings {
@@ -758,6 +763,7 @@ impl std::fmt::Debug for McpSettings {
             .field("audience", &self.audience)
             .field("required", &self.required)
             .field("unavailable_skip_secs", &self.unavailable_skip_secs)
+            .field("tools_per_caller", &self.tools_per_caller)
             .finish()
     }
 }
@@ -1988,6 +1994,7 @@ mod mcp_server_tests {
             allowed_tools = ["docs.*"]
             audience = "docs-mcp"
             unavailable_skip_secs = 15
+            tools_per_caller = true
             tool_grants = [{ requires = "docs:edit", tools = ["docs.edit_page"] }]
 
             [[mcp_servers]]
@@ -2006,6 +2013,8 @@ mod mcp_server_tests {
         assert_eq!(docs.connection.auth, McpAuth::Exchanged);
         assert_eq!(docs.connection.audience.as_deref(), Some("docs-mcp"));
         assert_eq!(docs.connection.unavailable_skip_secs, Some(15));
+        assert!(docs.connection.tools_per_caller);
+        assert!(!billing.connection.tools_per_caller, "off by default");
         assert_eq!(docs.tool_grants[0].tools, names(&["docs.edit_page"]));
         assert_eq!(billing.connection.auth, McpAuth::Forwarded);
         assert_eq!(billing.connection.required, Some(true));
