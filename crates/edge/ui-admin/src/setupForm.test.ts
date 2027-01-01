@@ -85,6 +85,7 @@ const agent: Agent = {
     audience: null,
     required: true,
     unavailable_skip_secs: 60,
+    tools_per_caller: false,
     has_discovery_credential: true,
     tool_prefix: null,
     allowed_tools: [],

@@ -165,7 +165,8 @@ async fn render(State(endpoint): State<Arc<MetricsEndpoint>>, headers: HeaderMap
 pub(crate) enum DiscoveryPhase {
     /// At build, with the service credential.
     Startup,
-    /// On a turn, because nothing was cached yet.
+    /// On a turn, because nothing was cached yet or the server's list is never
+    /// cached (`tools_per_caller`).
     Lazy,
     /// On a turn, because the cache was past its TTL.
     Refresh,

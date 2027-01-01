@@ -164,6 +164,14 @@ url = "https://mcp.harbor.example"
 #   (connection refused, DNS, TLS, connect timeout). A server that answers
 #   with an error, or whose address the outbound policy refuses, is retried
 #   every turn. Default 60; 0 never skips.
+# - tools_per_caller: set true when the server lists different tools for
+#   different customers. Off (the default), one list is kept for five minutes
+#   and shared by every customer. On, each turn lists the tools with its own
+#   customer's token, nothing is kept or shared, and a listing that fails
+#   counts as the server being down: if it timed out or could not connect, a
+#   server that is not required sits out unavailable_skip_secs for every
+#   customer. discovery_credential is then not used, so a required server is
+#   not checked at startup. allowed_tools still applies on top.
 # auth = "exchanged"
 # audience = "harbor-mcp"
 

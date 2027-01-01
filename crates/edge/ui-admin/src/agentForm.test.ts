@@ -55,6 +55,7 @@ const agent: Agent = {
     audience: null,
     required: true,
     unavailable_skip_secs: 60,
+    tools_per_caller: false,
     has_discovery_credential: true,
     tool_prefix: null,
     allowed_tools: ["acme.list_orders", "acme.reports.*"],
@@ -68,6 +69,7 @@ const agent: Agent = {
       audience: "docs-mcp",
       required: false,
       unavailable_skip_secs: 30,
+      tools_per_caller: true,
       has_discovery_credential: true,
       tool_prefix: "docs",
       allowed_tools: ["docs.search", "docs.pages.*"],
@@ -101,6 +103,7 @@ describe("integrationEdit", () => {
     ]);
     expect(integrationForm().passive_memory).toBe(true);
     expect(integrationForm().mcp.required).toBe(true);
+    expect(integrationForm().mcp.tools_per_caller).toBe(false);
     expect(integrationForm().mcp_servers).toEqual([]);
   });
 
@@ -113,6 +116,7 @@ describe("integrationEdit", () => {
         audience: null,
         required: true,
         unavailable_skip_secs: null,
+        tools_per_caller: false,
       },
       mcp_servers: [
         {
@@ -122,6 +126,7 @@ describe("integrationEdit", () => {
           audience: "docs-mcp",
           required: false,
           unavailable_skip_secs: 30,
+          tools_per_caller: true,
           tool_prefix: "docs",
           allowed_tools: ["docs.search", "docs.pages.*"],
           tool_grants: [{ source: "keycloak_role", requires: "editor", tools: ["docs.edit_page"] }],
@@ -221,6 +226,7 @@ describe("additional MCP servers", () => {
         audience: "docs-mcp",
         required: false,
         unavailable_skip_secs: "30",
+        tools_per_caller: true,
         tool_prefix: "docs",
         allowed_tools: "docs.search docs.pages.*",
         tool_grants: [{ source: "keycloak_role", requires: "editor", tools: "docs.edit_page" }],

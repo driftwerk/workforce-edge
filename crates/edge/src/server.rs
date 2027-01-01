@@ -3652,6 +3652,7 @@ fn server_view(spec: &McpServerSpec<'_>) -> serde_json::Value {
         "audience": spec.connection.audience,
         "required": spec.required,
         "unavailable_skip_secs": spec.unavailable_skip().as_secs(),
+        "tools_per_caller": spec.connection.tools_per_caller,
         "has_discovery_credential": spec.connection.has_discovery_credential(),
         "tool_prefix": spec.tool_prefix,
         "allowed_tools": spec.tools.allowed_tools,
@@ -3745,6 +3746,8 @@ struct McpEdit {
     required: Option<Option<bool>>,
     #[serde(default, deserialize_with = "double_option")]
     unavailable_skip_secs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    tools_per_caller: Option<Option<bool>>,
 }
 
 /// Manual `Debug` so a logged edit body can never print the credential.
@@ -3763,6 +3766,7 @@ impl std::fmt::Debug for McpEdit {
             .field("audience", &self.audience)
             .field("required", &self.required)
             .field("unavailable_skip_secs", &self.unavailable_skip_secs)
+            .field("tools_per_caller", &self.tools_per_caller)
             .finish()
     }
 }
@@ -3788,6 +3792,7 @@ impl McpEdit {
             unavailable_skip_secs: self
                 .unavailable_skip_secs
                 .unwrap_or(current.unavailable_skip_secs),
+            tools_per_caller: edited(self.tools_per_caller, current.tools_per_caller),
         }
     }
 }
@@ -7086,7 +7091,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tenant_tests {
+pub(crate) mod tenant_tests {
     //! The router serving two tenants by hostname, driven in-process.
     use std::collections::HashMap;
     use std::net::{IpAddr, SocketAddr};
@@ -9468,12 +9473,13 @@ mod tenant_tests {
                 agent["mcp_servers"],
                 serde_json::json!([
                     {"id": "docs", "url": docs_url, "auth": "exchanged", "audience": null,
-                     "required": false, "unavailable_skip_secs": 60, "has_discovery_credential": true,
+                     "required": false, "unavailable_skip_secs": 60, "tools_per_caller": false,
+                     "has_discovery_credential": true,
                      "tool_prefix": "docs", "allowed_tools": ["docs.search"],
                      "tool_grants": [{"source": "keycloak_role", "requires": "editor", "tools": ["docs.edit_page"]}]},
                     {"id": "billing", "url": format!("{}/mcp", billing.uri()), "auth": "forwarded",
                      "audience": null, "required": false, "unavailable_skip_secs": 60,
-                     "has_discovery_credential": false, "tool_prefix": null,
+                     "tools_per_caller": false, "has_discovery_credential": false, "tool_prefix": null,
                      "allowed_tools": ["billing.*"], "tool_grants": []},
                 ])
             );
@@ -9488,6 +9494,7 @@ mod tenant_tests {
             );
             assert!(raw["mcp_servers"][0].get("required").is_none(), "{raw}");
             assert!(raw["mcp_servers"][0].get("unavailable_skip_secs").is_none(), "{raw}");
+            assert!(raw["mcp_servers"][0].get("tools_per_caller").is_none(), "{raw}");
             assert_eq!(credential_of(&saved, "docs").as_deref(), Some(DOCS_SECRET));
 
             // What the editor sends back unchanged stores exactly what was there.
@@ -9666,7 +9673,7 @@ mod tenant_tests {
             let merged = |patch: Value| {
                 let mut row = serde_json::json!({
                     "id": "docs", "url": docs_url, "auth": "exchanged", "audience": "docs-aud",
-                    "required": false, "unavailable_skip_secs": 15, "tool_prefix": "docs",
+                    "required": false, "unavailable_skip_secs": 15, "tools_per_caller": false, "tool_prefix": "docs",
                     "allowed_tools": ["docs.search"], "tool_grants": grant("editor", "docs.edit_page"),
                 });
                 row.as_object_mut()
@@ -9696,6 +9703,12 @@ mod tenant_tests {
                     "unavailable_skip_secs", 30.into()),
                 (serde_json::json!({}), serde_json::json!({"unavailable_skip_secs": null}),
                     "unavailable_skip_secs", crate::agent::DEFAULT_UNAVAILABLE_SKIP_SECS.into()),
+                (serde_json::json!({}), serde_json::json!({"tools_per_caller": true}),
+                    "tools_per_caller", true.into()),
+                (serde_json::json!({"tools_per_caller": true}), serde_json::json!({"audience": "other-aud"}),
+                    "tools_per_caller", true.into()),
+                (serde_json::json!({"tools_per_caller": true}), serde_json::json!({"tools_per_caller": null}),
+                    "tools_per_caller", false.into()),
                 (serde_json::json!({}), serde_json::json!({"tool_prefix": "pages",
                     "allowed_tools": ["pages.search"], "tool_grants": grant("editor", "pages.edit_page")}),
                     "tool_prefix", "pages".into()),
@@ -9762,7 +9775,7 @@ mod tenant_tests {
                 listed("wiki").await.unwrap(),
                 serde_json::json!({"id": "wiki", "url": docs_url, "auth": "exchanged", "audience": null,
                     "required": false, "unavailable_skip_secs": crate::agent::DEFAULT_UNAVAILABLE_SKIP_SECS,
-                    "has_discovery_credential": false, "tool_prefix": "wiki",
+                    "tools_per_caller": false, "has_discovery_credential": false, "tool_prefix": "wiki",
                     "allowed_tools": ["wiki.search"], "tool_grants": []})
             );
             assert_eq!(listed("docs").await.unwrap()["audience"], "docs-aud");
@@ -10348,7 +10361,7 @@ mod tenant_tests {
     /// Every log line the process emits from the first call on, so a test
     /// can assert what a secret never reached. One global subscriber for the
     /// test binary; installed on first use.
-    fn captured_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    pub(crate) fn captured_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
         static LOGS: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> =
             std::sync::OnceLock::new();
         Arc::clone(LOGS.get_or_init(|| {

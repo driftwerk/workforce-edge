@@ -59,6 +59,7 @@ export interface McpConnectionRow {
   audience: string;
   required: boolean;
   unavailable_skip_secs: string;
+  tools_per_caller: boolean;
 }
 
 /** An additional MCP server as the editor holds it. */
@@ -103,6 +104,7 @@ function connectionRow(server: McpServer | null | undefined, requiredByDefault: 
     audience: server?.audience ?? "",
     required: server?.required ?? requiredByDefault,
     unavailable_skip_secs: String(server?.unavailable_skip_secs ?? DEFAULT_SKIP_SECS),
+    tools_per_caller: server?.tools_per_caller ?? false,
   };
 }
 
@@ -162,6 +164,7 @@ function connectionEdit(c: McpConnectionRow): McpEdit {
     audience: c.auth === "exchanged" ? c.audience.trim() || null : null,
     required: c.required,
     unavailable_skip_secs: c.required || Number.isNaN(secs) || secs < 0 ? null : secs,
+    tools_per_caller: c.tools_per_caller,
     ...credentialField(c.credential, c.clear_credential),
   };
 }

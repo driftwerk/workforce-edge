@@ -408,6 +408,7 @@ export interface McpServer {
   audience: string | null;
   required: boolean;
   unavailable_skip_secs: number;
+  tools_per_caller: boolean;
   has_discovery_credential: boolean;
   tool_prefix: string | null;
   allowed_tools: string[];
@@ -425,6 +426,7 @@ export interface McpEdit {
   audience?: string | null;
   required?: boolean | null;
   unavailable_skip_secs?: number | null;
+  tools_per_caller?: boolean | null;
 }
 
 /** An additional MCP server as PUT/POST carry it: its connection plus its

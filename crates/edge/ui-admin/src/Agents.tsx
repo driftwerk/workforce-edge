@@ -414,6 +414,21 @@ function McpConnectionFields({
           onChange={(e) => set("unavailable_skip_secs", e.target.value)}
         />
       </div>
+      <label>
+        Tool list
+        <span className="hint">when ticked, listed on every turn with that customer's token, and the discovery credential is not used</span>
+      </label>
+      <div className="op-add" style={{ margin: 0 }}>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={value.tools_per_caller}
+            disabled={off}
+            onChange={(e) => set("tools_per_caller", e.target.checked)}
+          />
+          Different for each customer
+        </label>
+      </div>
     </>
   );
 }
