@@ -134,6 +134,12 @@ describe("an answer's tables", () => {
     }
   });
 
+  it("offer a CSV throughout when the agent does not check exports", async () => {
+    answer({ streaming: true });
+    expect(await screen.findByText("Ann")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /CSV/ })).toBeTruthy();
+  });
+
   it("gain the CSV when a streamed answer completes", async () => {
     const m = msg({ role: "assistant", text, streaming: true });
     const f = features({ tables: true });

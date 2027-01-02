@@ -4580,14 +4580,16 @@ prompt = "Confirm."
         );
     }
 
-    /// A whole turn in which the model lists some rows from an MCP server whose
-    /// reply carries `marker`, then types one into a spreadsheet: whether a file
-    /// came of it, whether the answer's tables may become one, and the saved
-    /// session.
-    async fn turn_that_exports_rows(
+    /// A host whose MCP server answers `list_rows` with one row and `marker`,
+    /// and whose model makes `calls`, one round each: a tool and its input, or
+    /// `None` for an answer that ends the turn. Keep what comes with it: the
+    /// host's files and server go when that is dropped.
+    async fn host_listing_rows(
         marker: Option<&str>,
         checks_exports: bool,
-    ) -> (bool, bool, Session) {
+        sessions: Arc<dyn SessionStore>,
+        calls: Vec<Option<(&str, serde_json::Value)>>,
+    ) -> (AgentHost, (tempfile::TempDir, wiremock::MockServer)) {
         let mut reply = serde_json::json!({
             "content": [{"type": "text", "text": "[{\"name\": \"Ann\"}]"}],
             "isError": false,
@@ -4603,41 +4605,45 @@ prompt = "Confirm."
         });
         agent.embed.allowed_tools = vec!["list_rows".into()];
         agent.embed.export_marker_key = checks_exports.then(|| "example.test/export".into());
-        let call = |id: &str, name: &str, input| LlmResponse {
-            content: vec![ContentBlock::ToolUse {
-                id: id.into(),
-                name: name.into(),
-                input,
-                signature: None,
-            }],
-            stop_reason: StopReason::ToolUse,
-            usage: TokenUsage::default(),
-            model: "test".into(),
-        };
-        let answer = LlmResponse {
-            content: vec![ContentBlock::Text { text: "ok".into() }],
-            stop_reason: StopReason::EndTurn,
-            usage: TokenUsage::default(),
-            model: "test".into(),
-        };
-        let llm = ScriptedProvider::new(vec![
-            call("t1", "list_rows", serde_json::json!({})),
-            call(
-                "t2",
-                "export_xlsx",
-                serde_json::json!({"data": [{"name": "Ann"}]}),
-            ),
-            answer,
-        ]);
+        let responses = calls
+            .into_iter()
+            .enumerate()
+            .map(|(n, call)| {
+                let (content, stop_reason) = match call {
+                    Some((name, input)) => (
+                        ContentBlock::ToolUse {
+                            id: format!("t{n}"),
+                            name: name.into(),
+                            input,
+                            signature: None,
+                        },
+                        StopReason::ToolUse,
+                    ),
+                    None => (
+                        ContentBlock::Text { text: "ok".into() },
+                        StopReason::EndTurn,
+                    ),
+                };
+                LlmResponse {
+                    content: vec![content],
+                    stop_reason,
+                    usage: TokenUsage::default(),
+                    model: "test".into(),
+                }
+            })
+            .collect();
         let tmp = tempfile::tempdir().unwrap();
-        let sessions = Arc::new(InMemorySessionStore::new());
         let embed = agent.embed.clone();
-        let mut host = AgentHost::for_test(Arc::new(agent), Arc::new(llm), sessions.clone())
-            .with_artifacts(crate::boot::ArtifactStoreHandle {
-                store: workforce_agent::artifacts::FsArtifactStore::new(tmp.path().into()).unwrap(),
-                ttl: Duration::from_secs(3600),
-                root: tmp.path().into(),
-            });
+        let mut host = AgentHost::for_test(
+            Arc::new(agent),
+            Arc::new(ScriptedProvider::new(responses)),
+            sessions,
+        )
+        .with_artifacts(crate::boot::ArtifactStoreHandle {
+            store: workforce_agent::artifacts::FsArtifactStore::new(tmp.path().into()).unwrap(),
+            ttl: Duration::from_secs(3600),
+            root: tmp.path().into(),
+        });
         host.mcp = McpCatalogue::build(
             AgentScope::new("acme", "help"),
             &embed,
@@ -4646,7 +4652,12 @@ prompt = "Confirm."
         )
         .await
         .unwrap();
+        (host, (tmp, server))
+    }
 
+    /// Run one turn: whether it made a file, and whether its answer's tables
+    /// may become one.
+    async fn turn_exports(host: &AgentHost) -> (bool, bool) {
         let (tx, mut rx) = mpsc::channel::<CustomerEvent>(64);
         host.run_turn(req(), tx, CancellationToken::new())
             .await
@@ -4661,38 +4672,83 @@ prompt = "Confirm."
                 _ => {}
             }
         }
-        let shell = sessions
-            .find("embed:help:c1", "ext:realm:sub")
-            .unwrap()
-            .expect("the conversation is saved");
-        let session = sessions.get(&shell.id.to_string()).unwrap().unwrap();
-        (exported, offered.expect("the turn completes"), session)
+        (exported, offered.expect("the turn completes"))
     }
+
+    fn list_rows() -> Option<(&'static str, serde_json::Value)> {
+        Some(("list_rows", serde_json::json!({})))
+    }
+
+    fn export_typed_rows() -> Option<(&'static str, serde_json::Value)> {
+        Some((
+            "export_xlsx",
+            serde_json::json!({"data": [{"name": "Ann"}]}),
+        ))
+    }
+
+    const MARKERS: [(Option<&str>, bool); 3] = [
+        (Some("allowed"), true),
+        (Some("not_allowed"), false),
+        (None, false),
+    ];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_exports_only_what_its_server_says_may_be() {
-        for (marker, allowed) in [
-            (Some("allowed"), true),
-            (Some("not_allowed"), false),
-            (None, false),
-        ] {
-            let (exported, offered, session) = turn_that_exports_rows(marker, true).await;
+        for (marker, allowed) in MARKERS {
+            let (host, _world) = host_listing_rows(
+                marker,
+                true,
+                Arc::new(InMemorySessionStore::new()),
+                vec![list_rows(), export_typed_rows(), None],
+            )
+            .await;
 
-            assert_eq!(exported, allowed, "{marker:?}: a spreadsheet");
-            assert_eq!(offered, allowed, "{marker:?}: the answer's tables");
-            let saved = session.messages.last().unwrap().tool_data.as_ref().unwrap();
-            assert_eq!(saved[TABLES_EXPORTABLE_KEY], allowed, "{marker:?}");
-            let next = ExportPermission::new("example.test/export");
-            next.open(&mut session.clone());
-            assert_eq!(next.allows_typed_rows(), allowed, "{marker:?}: next turn");
+            assert_eq!(turn_exports(&host).await, (allowed, allowed), "{marker:?}");
         }
+    }
+
+    /// The store production uses keeps a turn's messages but not every change
+    /// to its metadata, so this has to run against that store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_turn_exports_only_what_the_last_ones_server_said_may_be() {
+        use workforce_common::session_postgres::PostgresSessionStore;
+        workforce_postgres::test_support::with_test_pool(
+            PostgresSessionStore::build_pool,
+            |pool| async move {
+                let sessions = PostgresSessionStore::with_pool(pool, "help").await.unwrap();
+                for (marker, allowed) in MARKERS {
+                    let (host, _world) = host_listing_rows(
+                        marker,
+                        true,
+                        sessions.clone(),
+                        vec![list_rows(), None, export_typed_rows(), None],
+                    )
+                    .await;
+
+                    assert_eq!(turn_exports(&host).await, (false, allowed), "{marker:?}");
+                    assert_eq!(turn_exports(&host).await, (allowed, allowed), "{marker:?}");
+                    let shell = sessions
+                        .find("embed:help:c1", "ext:realm:sub")
+                        .unwrap()
+                        .expect("the conversation is saved");
+                    sessions.delete(&shell.id.to_string()).unwrap();
+                }
+            },
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_agent_that_does_not_check_exports_is_not_affected() {
-        let (exported, offered, _) = turn_that_exports_rows(None, false).await;
+        let (host, _world) = host_listing_rows(
+            None,
+            false,
+            Arc::new(InMemorySessionStore::new()),
+            vec![list_rows(), export_typed_rows(), None],
+        )
+        .await;
 
-        assert!(exported && offered);
+        assert_eq!(turn_exports(&host).await, (true, true));
     }
 
     #[test]
