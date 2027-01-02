@@ -317,6 +317,7 @@ function TableChrome({
 function InlineTable({
   spec,
   truncated,
+  exportable,
 }: {
   spec: InlineTableSpec;
   truncated?: string;
@@ -377,7 +378,7 @@ function InlineTable({
       paged={total > INLINE_PAGE_SIZES[0]}
       pageSizes={INLINE_PAGE_SIZES}
       footer={{ count: filtered.length, total, note: truncated }}
-      onCsv={exportCsv}
+      onCsv={exportable ? exportCsv : undefined}
       lockKey={spec}
     />
   );

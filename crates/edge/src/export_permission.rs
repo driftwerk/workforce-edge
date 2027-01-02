@@ -124,13 +124,28 @@ impl ExportPermission {
 
     /// Whether rows that are in the conversation itself may become a file.
     pub fn allows_typed_rows(&self) -> bool {
-        true
+        !self.state().restricted
     }
 
     /// Why `input`, a call of the spreadsheet tool, is refused. Every sheet
     /// has to be allowed.
-    pub fn refusal(&self, _input: &Value) -> Option<&'static str> {
-        None
+    pub fn refusal(&self, input: &Value) -> Option<&'static str> {
+        let state = self.state();
+        let sheets = input["sheets"].as_array().into_iter().flatten();
+        let refused = std::iter::once(input).chain(sheets).find_map(|sheet| {
+            if !sheet["data"].is_null() && state.restricted {
+                return Some(TYPED_ROWS_REFUSED);
+            }
+            sheet["artifact_id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && !state.exportable.iter().any(|known| known == id))
+                .map(|_| RESULT_REFUSED)
+        })?;
+        Some(if state.older {
+            OLDER_CONVERSATION_REFUSED
+        } else {
+            refused
+        })
     }
 
     fn marker(&self, output: &Value) -> Marker {
