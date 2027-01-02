@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { EdgeConnection } from "./connection";
+import { EdgeConnection, type TurnDone } from "./connection";
 
 /** A scriptable stand-in for the browser WebSocket. */
 class FakeWebSocket {
@@ -67,11 +67,11 @@ function collect(gen: AsyncGenerator<string, void>) {
   return out;
 }
 
-async function connectedStream(onProgress?: (label: string) => void) {
+async function connectedStream(onProgress?: (label: string) => void, onDone?: TurnDone) {
   const conn = new EdgeConnection("http://edge", "helper", "tok");
   const ctrl = new AbortController();
   const out = collect(
-    conn.stream("hello", ctrl.signal, undefined, undefined, undefined, onProgress),
+    conn.stream("hello", ctrl.signal, onDone, undefined, undefined, onProgress),
   );
   await settle();
   const ws = last(FakeWebSocket.instances);
@@ -231,5 +231,17 @@ describe("EdgeConnection stream", () => {
     await settle();
     expect(out.done).toBe(true);
     expect(out.error?.message).toBe("connection-lost");
+  });
+});
+
+describe("whether a completed answer's tables may become a file", () => {
+  it("is what the done frame says, and no when it says nothing", async () => {
+    for (const [said, expected] of [[true, true], [false, false], [undefined, false]]) {
+      const onDone = vi.fn();
+      const { ws } = await connectedStream(undefined, onDone);
+      ws.frame({ type: "done", content: "Hello", message_id: "m1", tables_exportable: said });
+      await settle();
+      expect(onDone).toHaveBeenCalledWith("m1", expected);
+    }
   });
 });

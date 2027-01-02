@@ -51,6 +51,7 @@ export function RichBlock({
   streaming,
   fallback,
   excalidraw = false,
+  exportable = false,
 }: {
   kind: RichKind;
   payload: string;
@@ -59,6 +60,8 @@ export function RichBlock({
   /** Whether a diagram offers the Excalidraw download. Image download is
    *  unconditional, so only this one is threaded through. */
   excalidraw?: boolean;
+  /** Whether a table offers its rows as a file. */
+  exportable?: boolean;
 }) {
   const validated = useMemo(() => {
     const parsed = parsePayload(payload);
@@ -94,7 +97,7 @@ export function RichBlock({
   return (
     <Suspense fallback={<Skeleton kind={kind} />}>
       {"mode" in spec ? (
-        <WfTable spec={spec} truncated={validated.truncated} />
+        <WfTable spec={spec} truncated={validated.truncated} exportable={exportable} />
       ) : "regions" in spec ? (
         <WfMap spec={spec} />
       ) : "images" in spec ? (

@@ -233,6 +233,13 @@ pub struct EmbedSettings {
     /// or `_`.
     #[serde(default)]
     pub spill_skip_tools: Vec<String>,
+    /// The `_meta` key under which this agent's MCP servers say whether a
+    /// result may be exported: `allowed`, `not_allowed`, or `no_records` for a
+    /// lookup that holds none. Once named, a result with no answer may not be,
+    /// and neither may a file the customer attached. `None` or blank ⇒ exports
+    /// are not checked.
+    #[serde(default)]
+    pub export_marker_key: Option<String>,
     /// Opt-in "download for Excalidraw" affordance on a rendered diagram. Purely
     /// a widget control — the model is never told about it — so an operator can
     /// keep a third-party tool's name off their customer surface. Downloading a
@@ -468,6 +475,14 @@ impl EmbedSettings {
     /// Inline image rendering is off unless explicitly enabled.
     pub fn inline_images_enabled(&self) -> bool {
         self.inline_images == Some(true)
+    }
+
+    /// The key that says whether a result may be exported, if this agent names one.
+    pub fn export_marker_key(&self) -> Option<&str> {
+        self.export_marker_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
     }
 
     /// Every tool exempted from spilling for this agent: the shared content
@@ -1851,6 +1866,21 @@ mod image_config_tests {
         assert!(embed
             .spill_skip_tools()
             .contains(&"staff_item_media_urls".to_string()));
+    }
+
+    #[test]
+    fn a_blank_export_marker_key_is_no_key() {
+        for (value, key) in [
+            ("", None),
+            (" ", None),
+            ("example.test/export", Some("example.test/export")),
+        ] {
+            let embed: EmbedSettings = toml::from_str(&format!(
+                "keycloak_issuer = \"https://kc\"\nexport_marker_key = \"{value}\""
+            ))
+            .unwrap();
+            assert_eq!(embed.export_marker_key(), key);
+        }
     }
 
     /// The edge spills any tool result over 8 KB to an artifact handle. That is

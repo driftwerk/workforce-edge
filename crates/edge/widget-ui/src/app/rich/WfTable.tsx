@@ -314,7 +314,14 @@ function TableChrome({
   );
 }
 
-function InlineTable({ spec, truncated }: { spec: InlineTableSpec; truncated?: string }) {
+function InlineTable({
+  spec,
+  truncated,
+}: {
+  spec: InlineTableSpec;
+  truncated?: string;
+  exportable: boolean;
+}) {
   const types = useMemo(() => inferColumnTypes(spec), [spec]);
   const styles = useMemo(
     () => spec.columns.map((col, i) => columnStyle(col, types[i], spec.rows, i)),
@@ -508,13 +515,15 @@ function ArtifactTable({ spec }: { spec: ArtifactTableSpec }) {
 export default function WfTable({
   spec,
   truncated,
+  exportable = false,
 }: {
   spec: TableSpec;
   truncated?: string;
+  exportable?: boolean;
 }): ReactNode {
   return spec.mode === "artifact" ? (
     <ArtifactTable spec={spec} />
   ) : (
-    <InlineTable spec={spec} truncated={truncated} />
+    <InlineTable spec={spec} truncated={truncated} exportable={exportable} />
   );
 }

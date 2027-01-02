@@ -20,6 +20,7 @@ pub mod curator;
 pub mod demo;
 pub mod erasure;
 pub mod export;
+pub mod export_permission;
 pub mod extract;
 pub mod git_config;
 pub mod grader;

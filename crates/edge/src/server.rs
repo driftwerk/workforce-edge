@@ -1635,10 +1635,13 @@ fn customer_frame(event: &CustomerEvent, session_id: &str) -> ServerFrame {
     match event {
         CustomerEvent::Typing => ServerFrame::new("typing", None, session_id),
         CustomerEvent::Delta { text } => ServerFrame::new("token", Some(text.clone()), session_id),
-        CustomerEvent::Done { text, message_id } => {
-            ServerFrame::new("done", Some(text.clone()), session_id)
-                .with_message_id(message_id.clone())
-        }
+        CustomerEvent::Done {
+            text,
+            message_id,
+            tables_exportable,
+        } => ServerFrame::new("done", Some(text.clone()), session_id)
+            .with_message_id(message_id.clone())
+            .with_tables_exportable(*tables_exportable),
         CustomerEvent::Error { message } => {
             ServerFrame::new("error", Some(message.clone()), session_id)
         }
@@ -1708,6 +1711,8 @@ struct ConversationMessage {
     /// than by position. Absent on user rows and on answers saved before this.
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<String>,
+    /// Whether the widget may offer this answer's tables as a file.
+    tables_exportable: bool,
 }
 
 /// A page of a conversation's transcript, newest-anchored. `start` is the index
@@ -1758,7 +1763,12 @@ fn summarize(
     })
 }
 
-fn transcript(session: &workforce_common::session::Session) -> Vec<ConversationMessage> {
+/// `exports_checked` is whether the agent checks exports: if it does, only an
+/// answer recorded as exportable is.
+fn transcript(
+    session: &workforce_common::session::Session,
+    exports_checked: bool,
+) -> Vec<ConversationMessage> {
     session
         .messages
         .iter()
@@ -1787,6 +1797,11 @@ fn transcript(session: &workforce_common::session::Session) -> Vec<ConversationM
                 .and_then(|td| td.get("edge_reply_to"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let recorded = m
+                .tool_data
+                .as_ref()
+                .and_then(|td| td.get(crate::host::TABLES_EXPORTABLE_KEY))
+                .and_then(|v| v.as_bool());
             Some(ConversationMessage {
                 role,
                 content: m.content.clone(),
@@ -1794,6 +1809,7 @@ fn transcript(session: &workforce_common::session::Session) -> Vec<ConversationM
                 message_id: (role == "assistant").then(|| m.id.clone()),
                 attachments,
                 reply_to,
+                tables_exportable: !exports_checked || recorded == Some(true),
             })
         })
         .collect()
@@ -2163,7 +2179,8 @@ async fn get_conversation(
 
     // Newest-anchored window over the filtered transcript. `before` defaults to
     // the end (latest page); older pages walk backwards from there.
-    let all = transcript(&session);
+    let exports_checked = caller.host.agent().embed.export_marker_key().is_some();
+    let all = transcript(&session, exports_checked);
     let limit = page
         .limit
         .unwrap_or(TRANSCRIPT_PAGE)
@@ -4697,6 +4714,7 @@ async fn admin_agent_create(
             images: c.images,
             image_hosts: c.image_hosts,
             spill_skip_tools: c.spill_skip_tools,
+            export_marker_key: None,
             uploads: c.uploads.unwrap_or_default(),
             upload_max_mb: c.upload_max_mb,
             drawing: c.drawing,
@@ -5032,7 +5050,7 @@ async fn admin_conversation_transcript(
         "owner": session.owner,
         "display_name": display_name,
         "title": display_title(&session),
-        "messages": transcript(&session),
+        "messages": transcript(&session, host.agent().embed.export_marker_key().is_some()),
     }))
     .into_response()
 }
@@ -6510,7 +6528,7 @@ mod tests {
         s.add_user_message("hello", None);
         s.add_assistant_message("hi there", 2);
         s.set_system_message("internal persona");
-        let t = transcript(&s);
+        let t = transcript(&s, false);
         assert_eq!(t.len(), 2);
         assert_eq!(t[0].role, "user");
         assert_eq!(t[0].content, "hello");
@@ -6532,7 +6550,7 @@ mod tests {
                 "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             }]
         }));
-        let t = transcript(&s);
+        let t = transcript(&s, false);
         assert_eq!(t.len(), 2);
         assert!(
             t[0].attachments.is_none(),
@@ -6555,7 +6573,7 @@ mod tests {
         s.messages.last_mut().unwrap().tool_data =
             Some(serde_json::json!({ "edge_reply_to": "ref-a" }));
 
-        let t = transcript(&s);
+        let t = transcript(&s, false);
         assert_eq!(t[0].reply_to, None, "user rows carry no reference");
         assert_eq!(
             t[1].reply_to.as_deref(),
@@ -6565,12 +6583,31 @@ mod tests {
     }
 
     #[test]
+    fn transcript_offers_tables_as_files_only_where_recorded_if_the_agent_checks() {
+        let mut s = Session::new("embed:assistant:c-1", "ext:i:sub", "assistant");
+        for exportable in [Some(true), Some(false), None] {
+            s.add_assistant_message("a table", 1);
+            s.messages.last_mut().unwrap().tool_data =
+                exportable.map(|yes| serde_json::json!({ "edge_tables_exportable": yes }));
+        }
+        let offered = |exports_checked| -> Vec<bool> {
+            transcript(&s, exports_checked)
+                .iter()
+                .map(|m| m.tables_exportable)
+                .collect()
+        };
+
+        assert_eq!(offered(true), [true, false, false]);
+        assert_eq!(offered(false), [true, true, true]);
+    }
+
+    #[test]
     fn an_answer_saved_before_the_reference_existed_still_reads_cleanly() {
         let mut s = Session::new("embed:assistant:c-1", "ext:i:sub", "assistant");
         s.add_user_message("count?", None);
         s.add_assistant_message("42", 1);
         assert_eq!(
-            transcript(&s)[1].reply_to,
+            transcript(&s, false)[1].reply_to,
             None,
             "absent metadata must not break the transcript; the client falls back to position"
         );
@@ -6591,7 +6628,7 @@ mod tests {
             }]
         }));
         s.add_assistant_message("a sketch of a cat", 4);
-        let t = transcript(&s);
+        let t = transcript(&s, false);
         let files = t[0]
             .attachments
             .as_ref()
@@ -6662,6 +6699,7 @@ mod tests {
             images: None,
             image_hosts: vec![],
             spill_skip_tools: vec![],
+            export_marker_key: None,
             forms: None,
             maps: None,
             tool_grants: vec![],
@@ -6703,6 +6741,7 @@ mod tests {
             &CustomerEvent::Done {
                 text: "answer".into(),
                 message_id: Some("msg-1".into()),
+                tables_exportable: true,
             },
             "s",
         );
@@ -6710,6 +6749,7 @@ mod tests {
         assert_eq!(done.content.as_deref(), Some("answer"));
         // The done frame surfaces the assistant message id for feedback rating.
         assert_eq!(done.message_id.as_deref(), Some("msg-1"));
+        assert_eq!(done.tables_exportable, Some(true));
 
         let attachment = customer_frame(
             &CustomerEvent::Attachment {

@@ -113,3 +113,34 @@ describe("the agent's produced files", () => {
     expect(container.querySelector(".wf-bubble-assistant")).toBeTruthy();
   });
 });
+
+describe("an answer's tables", () => {
+  const text = '```wf-table\n{"columns":["Name"],"rows":[["Ann"]]}\n```';
+  const answer = (over: Partial<Msg>) =>
+    row(msg({ role: "assistant", text, ...over }), features({ tables: true }));
+
+  it("offer a CSV once the server says they may be exported", async () => {
+    answer({ tablesExportable: true });
+    expect(await screen.findByText("Ann")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /CSV/ })).toBeTruthy();
+  });
+
+  it("offer none when the server says no, or says nothing", async () => {
+    for (const tablesExportable of [false, undefined]) {
+      answer({ tablesExportable });
+      expect(await screen.findByText("Ann")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /CSV/ })).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("gain the CSV when a streamed answer completes", async () => {
+    const m = msg({ role: "assistant", text, streaming: true });
+    const f = features({ tables: true });
+    const { rerender } = render(<MessageRow m={m} features={f} />);
+    expect(await screen.findByText("Ann")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /CSV/ })).toBeNull();
+    rerender(<MessageRow m={{ ...m, streaming: false, tablesExportable: true }} features={f} />);
+    expect(screen.getByRole("button", { name: /CSV/ })).toBeTruthy();
+  });
+});

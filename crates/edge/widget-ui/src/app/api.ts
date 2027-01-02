@@ -27,6 +27,8 @@ export interface TranscriptMessage {
    *  rows, on answers saved before this existed, and from older servers — the
    *  positional fallback covers those. */
   reply_to?: string;
+  /** Whether this answer's tables may be offered as a file. Absent means no. */
+  tables_exportable?: boolean;
 }
 
 export interface TranscriptPage {

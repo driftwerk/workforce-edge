@@ -320,6 +320,10 @@ pub struct ServerFrame {
     /// on every other frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// Whether the widget may offer the answer's tables as a file — set only on
+    /// the `done` frame. The widget takes its absence as no.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tables_exportable: Option<bool>,
     /// The downloadable file — set only on the `attachment` frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment: Option<AttachmentRef>,
@@ -337,6 +341,7 @@ impl ServerFrame {
             content,
             session_id: Some(session_id.to_string()),
             message_id: None,
+            tables_exportable: None,
             attachment: None,
             code: None,
         }
@@ -363,6 +368,12 @@ impl ServerFrame {
     /// [`Self::new`]; a `None` leaves the field absent from the wire.
     pub fn with_message_id(mut self, message_id: Option<String>) -> Self {
         self.message_id = message_id;
+        self
+    }
+
+    /// Say whether the answer's tables may become a file (for the `done` frame).
+    pub fn with_tables_exportable(mut self, exportable: bool) -> Self {
+        self.tables_exportable = Some(exportable);
         self
     }
 }

@@ -37,7 +37,7 @@ use workforce_agent::security::external_content::wrap_external_content;
 use workforce_agent::tools::registry::ToolRegistry;
 use workforce_common::redact::redact_secrets;
 use workforce_common::session::SessionAttachment;
-use workforce_common::session::{MessageRole, Session, SessionStore};
+use workforce_common::session::{MessageRole, Session, SessionStore, SpillConfig};
 use workforce_common::stream_redact::{RoundMark, StreamRedactor};
 use workforce_core::types::AgentId;
 use workforce_memory::store::MemoryStore;
@@ -51,6 +51,7 @@ use crate::analytics::{
 };
 use crate::boot::DataPlane;
 use crate::config::LlmConfig;
+use crate::export_permission::{self, ExportPermission};
 use crate::mcp::{McpCatalogue, TokenCell};
 use crate::metrics::AgentScope;
 use crate::outbound::OutboundPolicy;
@@ -189,6 +190,8 @@ pub enum CustomerEvent {
     Done {
         text: String,
         message_id: Option<String>,
+        /// Whether the widget may offer this answer's tables as a file.
+        tables_exportable: bool,
     },
     /// A turn-level error, safe to show (carries no internals).
     Error { message: String },
@@ -1468,6 +1471,7 @@ impl AgentHost {
                 },
             }
         };
+        let server_tools = tools.names();
         // Per-user tool tiers: every server discovered the UNION of its base +
         // grant tools; narrow it to what THIS user may use. Any write-tier tool
         // the user hasn't unlocked is unregistered, so the model never sees it.
@@ -1491,9 +1495,16 @@ impl AgentHost {
         tools.register(Arc::new(crate::version_tool::EdgeVersionTool));
         // The spreadsheet-export built-in, when file artifacts are configured: it
         // stages the .xlsx and streams an attachment reference to this widget.
-        // `attachments` collects each file's reference so the turn can persist it
+        // `files` collects each file's reference so the turn can persist it
         // onto the assistant message (the buttons then survive a widget reload).
-        let attachments = crate::export::AttachmentSink::default();
+        let files = crate::export::TurnFiles {
+            permission: self
+                .agent
+                .embed
+                .export_marker_key()
+                .map(ExportPermission::new),
+            ..Default::default()
+        };
         if let Some(artifacts) = &self.artifacts {
             tools.register(Arc::new(crate::export::EdgeExportXlsxTool::new(
                 artifacts.store.clone(),
@@ -1501,7 +1512,7 @@ impl AgentHost {
                 self.agent.id.clone(),
                 req.owner.clone(),
                 artifacts.ttl,
-                attachments.clone(),
+                files.clone(),
             )));
             // Read-only data plane over this customer's own staged artifacts, so
             // the model can filter/aggregate/shape a spilled large result without
@@ -1509,9 +1520,29 @@ impl AgentHost {
             tools.register(Arc::new(workforce_agent::tools::data::DataQueryTool));
             tools.register(Arc::new(workforce_agent::tools::data::DataInspectTool));
         }
+        if let Some(permission) = &files.permission {
+            export_permission::record_results(
+                &tools,
+                &server_tools,
+                permission,
+                &self.spill_config(),
+            );
+        }
         tracing::info!(agent = %self.agent.id, "edge turn: registry ready");
-        self.drive_turn(tools, req, events, attachments, cancel)
-            .await
+        self.drive_turn(tools, req, events, files, cancel).await
+    }
+
+    /// Spill mid-size tool results to an artifact well below the 32k default: a
+    /// few-hundred-row report is only ~20k, so at the default it stays inline
+    /// and the model re-types every row into `export_xlsx` — minutes of
+    /// generation on the GLM tier, blowing the turn cap. Staging it lets the
+    /// model export by `artifact_id` instead.
+    fn spill_config(&self) -> SpillConfig {
+        SpillConfig {
+            threshold_bytes: 8 * 1024,
+            skip_tools: self.agent.embed.spill_skip_tools(),
+            ..Default::default()
+        }
     }
 
     /// Drive the runner for one turn against a prepared tool registry. Split out
@@ -1523,7 +1554,7 @@ impl AgentHost {
         tools: Arc<ToolRegistry>,
         req: TurnRequest,
         events: mpsc::Sender<CustomerEvent>,
-        attachments: crate::export::AttachmentSink,
+        files: crate::export::TurnFiles,
         cancel: CancellationToken,
     ) -> Result<()> {
         let channel = format!("embed:{}:{}", self.agent.id, req.conversation);
@@ -1548,6 +1579,10 @@ impl AgentHost {
             .get_or_create(&channel, &req.owner, &self.agent.id)
             .wrap_err("opening customer session")?;
         tracing::info!(agent = %self.agent.id, "edge turn: session opened");
+        match &files.permission {
+            Some(permission) => permission.open(&mut session),
+            None => ExportPermission::forget(&mut session),
+        }
         let prior = prior_messages(&session);
         // Snapshot the preceding conversation for the answer grader now, before
         // this turn's question/answer are added to the session below.
@@ -1706,16 +1741,7 @@ impl AgentHost {
             max_tokens: Some(8192),
             max_rounds: MAX_ROUNDS,
             tier_registry: self.tier_registry.clone(),
-            // Spill mid-size tool results to an artifact well below the 32k
-            // default: a few-hundred-row report is only ~20k, so at the default
-            // it stays inline and the model re-types every row into `export_xlsx`
-            // — minutes of generation on the GLM tier, blowing the turn cap.
-            // Staging it lets the model export by `artifact_id` instead.
-            spill: workforce_common::session::SpillConfig {
-                threshold_bytes: 8 * 1024,
-                skip_tools: self.agent.embed.spill_skip_tools(),
-                ..Default::default()
-            },
+            spill: self.spill_config(),
             // A customer is watching this turn. Interactive termination makes
             // the final budgeted round an answer-only round (instead of a
             // "summarise your progress" wrap-up aimed at operators) and swaps
@@ -2091,8 +2117,20 @@ impl AgentHost {
         // Persist any files this turn produced onto the assistant message so the
         // widget can restore the download buttons after a reload — the socket
         // Attachment frame only delivers them live.
-        persist_attachments(&mut session, &attachments);
+        persist_attachments(&mut session, &files.attachments);
         stamp_reply_to(&mut session, req.client_ref.as_deref());
+        let tables_exportable = files
+            .permission
+            .as_ref()
+            .is_none_or(|permission| permission.allows_typed_rows());
+        if let Some(permission) = &files.permission {
+            permission.save(&mut session);
+            set_edge_meta(
+                &mut session,
+                TABLES_EXPORTABLE_KEY,
+                tables_exportable.into(),
+            );
+        }
         // Bound the persisted transcript so one long-lived conversation can't
         // grow the session blob (rewritten wholesale on every save) without end.
         let len = session.messages.len();
@@ -2202,6 +2240,7 @@ impl AgentHost {
             .send(CustomerEvent::Done {
                 text: answer,
                 message_id: Some(message_id),
+                tables_exportable,
             })
             .await;
         Ok(())
@@ -2787,6 +2826,9 @@ async fn registry_failure<T>(op: impl std::future::Future<Output = Result<T>>) -
     }
 }
 
+/// The message key that says whether an answer's tables may become a file.
+pub(crate) const TABLES_EXPORTABLE_KEY: &str = "edge_tables_exportable";
+
 /// Record the turn reference this answer belongs to (see
 /// [`crate::wire::ClientFrame::client_ref`]). No-op for a widget that sent none.
 fn stamp_reply_to(session: &mut Session, client_ref: Option<&str>) {
@@ -3215,6 +3257,7 @@ pub(crate) mod tests {
                 images: None,
                 image_hosts: vec![],
                 spill_skip_tools: vec![],
+                export_marker_key: None,
                 tool_grants: vec![],
                 permissions: None,
                 policy: None,
@@ -4535,6 +4578,121 @@ prompt = "Confirm."
                 .is_file(),
             "the file lands under this host's tenant and agent"
         );
+    }
+
+    /// A whole turn in which the model lists some rows from an MCP server whose
+    /// reply carries `marker`, then types one into a spreadsheet: whether a file
+    /// came of it, whether the answer's tables may become one, and the saved
+    /// session.
+    async fn turn_that_exports_rows(
+        marker: Option<&str>,
+        checks_exports: bool,
+    ) -> (bool, bool, Session) {
+        let mut reply = serde_json::json!({
+            "content": [{"type": "text", "text": "[{\"name\": \"Ann\"}]"}],
+            "isError": false,
+        });
+        if let Some(marker) = marker {
+            reply["_meta"] = serde_json::json!({ "example.test/export": marker });
+        }
+        let server = crate::mcp::tests::mock_mcp_answering("list_rows", reply).await;
+        let mut agent = test_agent().as_ref().clone();
+        agent.embed.mcp = Some(McpSettings {
+            url: server.uri(),
+            ..Default::default()
+        });
+        agent.embed.allowed_tools = vec!["list_rows".into()];
+        agent.embed.export_marker_key = checks_exports.then(|| "example.test/export".into());
+        let call = |id: &str, name: &str, input| LlmResponse {
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input,
+                signature: None,
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+            model: "test".into(),
+        };
+        let answer = LlmResponse {
+            content: vec![ContentBlock::Text { text: "ok".into() }],
+            stop_reason: StopReason::EndTurn,
+            usage: TokenUsage::default(),
+            model: "test".into(),
+        };
+        let llm = ScriptedProvider::new(vec![
+            call("t1", "list_rows", serde_json::json!({})),
+            call(
+                "t2",
+                "export_xlsx",
+                serde_json::json!({"data": [{"name": "Ann"}]}),
+            ),
+            answer,
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let embed = agent.embed.clone();
+        let mut host = AgentHost::for_test(Arc::new(agent), Arc::new(llm), sessions.clone())
+            .with_artifacts(crate::boot::ArtifactStoreHandle {
+                store: workforce_agent::artifacts::FsArtifactStore::new(tmp.path().into()).unwrap(),
+                ttl: Duration::from_secs(3600),
+                root: tmp.path().into(),
+            });
+        host.mcp = McpCatalogue::build(
+            AgentScope::new("acme", "help"),
+            &embed,
+            OutboundPolicy::Private,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<CustomerEvent>(64);
+        host.run_turn(req(), tx, CancellationToken::new())
+            .await
+            .expect("run_turn");
+        let (mut exported, mut offered) = (false, None);
+        while let Some(event) = rx.recv().await {
+            match event {
+                CustomerEvent::Attachment { .. } => exported = true,
+                CustomerEvent::Done {
+                    tables_exportable, ..
+                } => offered = Some(tables_exportable),
+                _ => {}
+            }
+        }
+        let shell = sessions
+            .find("embed:help:c1", "ext:realm:sub")
+            .unwrap()
+            .expect("the conversation is saved");
+        let session = sessions.get(&shell.id.to_string()).unwrap().unwrap();
+        (exported, offered.expect("the turn completes"), session)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_exports_only_what_its_server_says_may_be() {
+        for (marker, allowed) in [
+            (Some("allowed"), true),
+            (Some("not_allowed"), false),
+            (None, false),
+        ] {
+            let (exported, offered, session) = turn_that_exports_rows(marker, true).await;
+
+            assert_eq!(exported, allowed, "{marker:?}: a spreadsheet");
+            assert_eq!(offered, allowed, "{marker:?}: the answer's tables");
+            let saved = session.messages.last().unwrap().tool_data.as_ref().unwrap();
+            assert_eq!(saved[TABLES_EXPORTABLE_KEY], allowed, "{marker:?}");
+            let next = ExportPermission::new("example.test/export");
+            next.open(&mut session.clone());
+            assert_eq!(next.allows_typed_rows(), allowed, "{marker:?}: next turn");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_that_does_not_check_exports_is_not_affected() {
+        let (exported, offered, _) = turn_that_exports_rows(None, false).await;
+
+        assert!(exported && offered);
     }
 
     #[test]

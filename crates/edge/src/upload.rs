@@ -408,6 +408,7 @@ mod tests {
             images: None,
             image_hosts: vec![],
             spill_skip_tools: vec![],
+            export_marker_key: None,
             uploads: kinds,
             upload_max_mb: None,
             drawing: None,
