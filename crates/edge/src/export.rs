@@ -25,6 +25,7 @@ use workforce_agent::tools::export_xlsx::{
 };
 use workforce_agent::tools::{Tool, ToolResult};
 
+use crate::export_permission::ExportPermission;
 use crate::host::CustomerEvent;
 use crate::wire::AttachmentRef;
 
@@ -32,6 +33,14 @@ use crate::wire::AttachmentRef;
 /// them onto the assistant message after the run (the socket frame is live-only;
 /// this is what lets a download button survive a widget reload).
 pub type AttachmentSink = Arc<std::sync::Mutex<Vec<AttachmentRef>>>;
+
+/// What a turn shares with its tools about files: those it has produced, and
+/// whether its results may become one (`None` when the agent doesn't check).
+#[derive(Clone, Default)]
+pub struct TurnFiles {
+    pub attachments: AttachmentSink,
+    pub permission: Option<Arc<ExportPermission>>,
+}
 
 /// The edge's `export_xlsx` built-in — one per turn, carrying that turn's agent,
 /// owner, store handle, and customer event channel.
@@ -41,7 +50,7 @@ pub struct EdgeExportXlsxTool {
     agent_id: String,
     owner: String,
     ttl: Duration,
-    collected: AttachmentSink,
+    files: TurnFiles,
 }
 
 impl EdgeExportXlsxTool {
@@ -51,7 +60,7 @@ impl EdgeExportXlsxTool {
         agent_id: String,
         owner: String,
         ttl: Duration,
-        collected: AttachmentSink,
+        files: TurnFiles,
     ) -> Self {
         Self {
             store,
@@ -59,7 +68,7 @@ impl EdgeExportXlsxTool {
             agent_id,
             owner,
             ttl,
-            collected,
+            files,
         }
     }
 }
@@ -81,6 +90,15 @@ impl Tool for EdgeExportXlsxTool {
     async fn execute(&self, input: Value) -> Result<ToolResult> {
         let start = Instant::now();
         let elapsed = |t: Instant| t.elapsed().as_millis() as u64;
+
+        let refusal = self
+            .files
+            .permission
+            .as_ref()
+            .and_then(|permission| permission.refusal(&input));
+        if let Some(reason) = refusal {
+            return Ok(ToolResult::failure(reason, elapsed(start)));
+        }
 
         let (bytes, filename, total_rows, sheet_count) =
             match build_xlsx_from_input(&input, self.store.as_ref(), &self.agent_id) {
@@ -124,7 +142,7 @@ impl Tool for EdgeExportXlsxTool {
         // Record it so the turn can persist it onto the assistant message (the
         // download button then survives a widget reload). A poisoned lock just
         // means this file won't be rehydrated — never fail the export for it.
-        if let Ok(mut sink) = self.collected.lock() {
+        if let Ok(mut sink) = self.files.attachments.lock() {
             sink.push(file.clone());
         }
         // Reference only — the widget downloads the bytes from the authenticated
@@ -156,16 +174,16 @@ mod tests {
         store: Arc<dyn ArtifactStore>,
     ) -> (EdgeExportXlsxTool, Receiver<CustomerEvent>, AttachmentSink) {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        let collected = AttachmentSink::default();
+        let files = TurnFiles::default();
         let tool = EdgeExportXlsxTool::new(
             store,
             tx,
             "agent-a".to_string(),
             OWNER.to_string(),
             Duration::from_secs(3600),
-            collected.clone(),
+            files.clone(),
         );
-        (tool, rx, collected)
+        (tool, rx, files.attachments)
     }
 
     #[tokio::test]

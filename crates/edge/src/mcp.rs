@@ -2037,6 +2037,21 @@ pub(crate) mod tests {
         server
     }
 
+    /// A server with one `tool`, every call of which gives `result`.
+    pub(crate) async fn mock_mcp_answering(tool: &str, result: serde_json::Value) -> MockServer {
+        let server = MockServer::start().await;
+        mount_handshake(&server).await;
+        let listed = serde_json::json!({ "tools": [tool_json(tool)] });
+        for (rpc, answer) in [("tools/list", listed), ("tools/call", result)] {
+            Mock::given(method("POST"))
+                .and(BodyRpc(rpc))
+                .respond_with(move |req: &Request| json_rpc(rpc_id(req), answer.clone()))
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
     /// A server that answers every request with `status`.
     async fn broken_mcp(status: u16) -> MockServer {
         let server = MockServer::start().await;

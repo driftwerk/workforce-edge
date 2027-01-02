@@ -101,6 +101,21 @@ describe("WfTable inline", () => {
   });
 });
 
+describe("WfTable CSV", () => {
+  const spec = validSpec({ columns: ["Name"], rows: [["Ann"]] });
+
+  it("offers no file unless the table may be exported", () => {
+    render(<WfTable spec={spec} />);
+    expect(screen.getByText("Ann")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /CSV/ })).toBeNull();
+  });
+
+  it("offers a file when the table may be exported", () => {
+    render(<WfTable spec={spec} exportable />);
+    expect(screen.getByRole("button", { name: /CSV/ })).toBeTruthy();
+  });
+});
+
 describe("WfTable artifact", () => {
   const ARTIFACT = "art_0123456789abcdef0123456789abcdef";
   const edgeApi: EdgeApi = { base: "http://edge", agent: "a", token: { current: "t" } } as EdgeApi;

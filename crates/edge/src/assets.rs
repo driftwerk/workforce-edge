@@ -140,6 +140,7 @@ mod tests {
             images: None,
             image_hosts: vec![],
             spill_skip_tools: vec![],
+            export_marker_key: None,
             tool_grants: vec![],
             permissions: None,
             policy: None,

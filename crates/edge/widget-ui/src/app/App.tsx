@@ -15,7 +15,7 @@ import rehypeSanitize from "rehype-sanitize";
 
 import { dockAt, dragOrigin, dragStep, nextCorner, type Anchor, type Corner } from "../anchor";
 import type { FrameState, ScreenContext, ThemeTokens, WidgetEvent, WidgetFeatures } from "../protocol";
-import { EdgeConnection, isServerError, type Attachment } from "./connection";
+import { EdgeConnection, isServerError, type Attachment, type TurnDone } from "./connection";
 import { fenceInfo, richKind } from "./rich/fence";
 import { RichBlock } from "./rich/RichBlock";
 import { EdgeApiContext } from "./rich/apiContext";
@@ -99,6 +99,9 @@ export interface Msg {
    *  from the transcript on reload too; the underlying artifacts are TTL-swept
    *  server-side, so an old button may 404 when clicked (the button surfaces it). */
   attachments?: Attachment[];
+  /** Whether this answer's tables may be offered as a file; not until the
+   *  server says so, which it does when the answer completes. */
+  tablesExportable?: boolean;
   /** The reply is still streaming — an unparseable wf-* fence shows a skeleton
    *  (it may complete) instead of falling back to a code block. */
   streaming?: boolean;
@@ -174,6 +177,7 @@ function applyRecoveredReply(x: Msg, reply: TranscriptMessage | null, streamed =
       ...x,
       text: reply.content,
       attachments: mergeAttachments(x.attachments, reply.attachments),
+      tablesExportable: reply.tables_exportable,
       working: false,
       streaming: false,
     };
@@ -202,7 +206,7 @@ interface Turn {
   send: (
     conn: EdgeConnection,
     signal: AbortSignal,
-    onDone: (messageId?: string) => void,
+    onDone: TurnDone,
     onAttachment: (a: Attachment) => void,
     onProgress: (label: string) => void,
     /** This turn's reference, echoed back onto the answer so a recovery started
@@ -334,18 +338,22 @@ function MarkdownMessage({
   text,
   features,
   streaming,
+  tablesExportable,
 }: {
   text: string;
   features: WidgetFeatures;
   streaming: boolean;
+  tablesExportable: boolean;
 }) {
-  // Read `streaming` through a ref so the components map (and thus the `pre`
+  // Read `streaming` and `tablesExportable` through refs so the components map (and thus the `pre`
   // renderer identity) stays stable when a turn ends — otherwise a chart that
   // rendered mid-stream would remount and replay its animation. Re-render on the
   // final token still re-invokes the renderer, so an invalid block still swaps
   // from skeleton to its code-block fallback.
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
+  const exportableRef = useRef(tablesExportable);
+  exportableRef.current = tablesExportable;
   const components = useMemo<Components>(() => {
     if (
       !features.tables &&
@@ -368,6 +376,7 @@ function MarkdownMessage({
             streaming={streamingRef.current}
             fallback={<pre {...props} />}
             excalidraw={features.excalidraw}
+            exportable={exportableRef.current}
           />
         );
       },
@@ -554,7 +563,12 @@ export function MessageRow({
       {m.role === "assistant" ? (
         m.text ? (
           <ErrorBoundary>
-            <MarkdownMessage text={m.text} features={features} streaming={!!m.streaming} />
+            <MarkdownMessage
+              text={m.text}
+              features={features}
+              streaming={!!m.streaming}
+              tablesExportable={!!m.tablesExportable}
+            />
             {m.working && (
               <div className="wf-working">
                 <TypingDots />
@@ -701,6 +715,7 @@ const ChatPanel = memo(function ChatPanel({
     messageId: m.message_id,
     conversation: conversationId ?? undefined,
     attachments: m.attachments,
+    tablesExportable: m.tables_exportable,
   });
 
   // Poll the transcript for one row's saved answer, on a lifetime of its OWN.
@@ -975,14 +990,16 @@ const ChatPanel = memo(function ChatPanel({
     };
     armGap();
     let messageId: string | undefined;
+    let tablesExportable = false;
     let lastText = "";
     const clientRef = newTurnRef();
     try {
       for await (const acc of turn.send(
         conn.current,
         ctrl.signal,
-        (id) => {
+        (id, exportable) => {
           messageId = id;
+          tablesExportable = exportable;
         },
         (a) => {
           setMessages((m) =>
@@ -1002,6 +1019,9 @@ const ChatPanel = memo(function ChatPanel({
         setMessages((m) =>
           m.map((x) => (x.id === botId ? { ...x, text: acc, working: !acc, status: undefined } : x)),
         );
+      }
+      if (tablesExportable) {
+        setMessages((m) => m.map((x) => (x.id === botId ? { ...x, tablesExportable } : x)));
       }
       // Attach the answer's id + conversation so it can be rated. The socket knows
       // the conversation even on a new chat's first turn (set on `connected`).

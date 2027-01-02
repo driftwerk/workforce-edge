@@ -52,9 +52,16 @@ interface ServerFrame {
   /** The assistant message's id — present only on `done`, so the widget can rate
    *  that exact answer. */
   message_id?: string;
+  /** Whether the answer's tables may be offered as a file — present only on
+   *  `done`. Absent means no. */
+  tables_exportable?: boolean;
   /** The downloadable file — present only on `attachment`. */
   attachment?: Attachment;
 }
+
+/** A completed turn: the answer's id, and whether its tables may be offered as
+ *  a file. */
+export type TurnDone = (messageId: string | undefined, tablesExportable: boolean) => void;
 
 type Frame = (m: ServerFrame) => void;
 
@@ -174,7 +181,7 @@ export class EdgeConnection {
   async *stream(
     text: string,
     signal: AbortSignal,
-    onDone?: (messageId?: string) => void,
+    onDone?: TurnDone,
     onAttachment?: (a: Attachment) => void,
     context?: ScreenContext,
     onProgress?: (label: string) => void,
@@ -196,7 +203,7 @@ export class EdgeConnection {
     summary: string,
     values: Record<string, SubmitValue>,
     signal: AbortSignal,
-    onDone?: (messageId?: string) => void,
+    onDone?: TurnDone,
     onAttachment?: (a: Attachment) => void,
     onProgress?: (label: string) => void,
     clientRef?: string,
@@ -211,7 +218,7 @@ export class EdgeConnection {
   private async *run(
     frame: ClientFrame,
     signal: AbortSignal,
-    onDone?: (messageId?: string) => void,
+    onDone?: TurnDone,
     onAttachment?: (a: Attachment) => void,
     onProgress?: (label: string) => void,
   ): AsyncGenerator<string, void> {
@@ -325,7 +332,7 @@ export class EdgeConnection {
         finished = true;
         // Inside the `started` gate so a just-interrupted prior turn's stray
         // `done` can't attach the wrong id to this answer.
-        onDone?.(m.message_id);
+        onDone?.(m.message_id, m.tables_exportable === true);
       }
       bump();
     };
